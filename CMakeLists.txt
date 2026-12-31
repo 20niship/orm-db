@@ -163,6 +163,7 @@ if(ORM_BUILD_TESTS)
   orm_compile_fail(lossy_aggregate_comparison "use of deleted function")
   orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")
   orm_compile_fail(runtime_sql_pointer "call to consteval function 'orm::Sql\\(input\\)' is not a constant expression")
+  orm_compile_fail(async_return_query "run\\(\\) must not return a Task or a Query")
 
   if(ORM_WITH_SQLITE)
     add_executable(blog_example examples/blog.cpp)
