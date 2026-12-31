@@ -34,7 +34,7 @@ jobs:
             image: mysql:8.4
             # 初期化中の一時サーバーは TCP を開かないので、TCP で ping する。
             health: mysqladmin ping -h 127.0.0.1
-            client: libmysqlclient-dev
+            client: libmysqlclient-dev mysql-client
             cxxflags: ""
           - name: asan-ubsan
             image: mariadb:11.8
@@ -58,7 +58,8 @@ jobs:
           MYSQL_USER: orm
           MYSQL_PASSWORD: orm-ci-only
           MYSQL_DATABASE: orm_test
-          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+          MYSQL_ROOT_PASSWORD: orm-ci-only
+          MARIADB_ROOT_PASSWORD: orm-ci-only
         options: >-
           --health-cmd "${{ matrix.health }}"
           --health-interval 5s
@@ -76,18 +77,47 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             g++-16 gcc-16 cmake ninja-build pkg-config git ca-certificates postgresql-client \
-            libsqlite3-dev libpq-dev ${{ matrix.client }}
+            openssl libsqlite3-dev libpq-dev ${{ matrix.client }}
       - uses: actions/checkout@v7
-      # MariaDB と MySQL は既定で TLS が有効。PostgreSQL はイメージ付属の自己署名証明書で有効にする。
+      # MariaDB と MySQL は既定で TLS が有効。PostgreSQL と MySQL は、CA が分かる証明書に差し替えて
+      # 正しい CA での成功とホスト名の不一致も確認する (MariaDB の同じ確認は macOS の job で行う)。
+      # service container にはファイルを置けないので、SQL でサーバーに書き込んで読み直させる。
       - name: Enable TLS on PostgreSQL
         env:
           PGPASSWORD: orm-ci-only
-        run: >-
-          psql -h postgres -U orm -d orm_test -v ON_ERROR_STOP=1
-          -c "ALTER SYSTEM SET ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'"
-          -c "ALTER SYSTEM SET ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'"
-          -c "ALTER SYSTEM SET ssl = on"
-          -c "SELECT pg_reload_conf()"
+        run: |
+          sh tests/tls/gen_certs.sh "$RUNNER_TEMP/pg-certs" DNS:postgres
+          cd "$RUNNER_TEMP/pg-certs"
+          psql -h postgres -U orm -d orm_test -v ON_ERROR_STOP=1 \
+            -v cert="$(cat server.pem)" -v key="$(cat server.key)" <<'SQL'
+          SELECT lo_export(lo_from_bytea(0, convert_to(:'cert', 'UTF8')), '/tmp/server.pem');
+          SELECT lo_export(lo_from_bytea(0, convert_to(:'key', 'UTF8')), '/tmp/server.key');
+          COPY (SELECT 1) TO PROGRAM 'chmod 600 /tmp/server.key';
+          ALTER SYSTEM SET ssl_cert_file = '/tmp/server.pem';
+          ALTER SYSTEM SET ssl_key_file = '/tmp/server.key';
+          ALTER SYSTEM SET ssl = on;
+          SELECT pg_reload_conf();
+          SQL
+          echo "ORM_TEST_PG_CA=$PWD/ca.pem" >> "$GITHUB_ENV"
+          echo "ORM_TEST_PG_WRONG_HOST=$(getent ahostsv4 postgres | awk 'NR==1{print $1}')" >> "$GITHUB_ENV"
+      - name: Replace the MySQL certificate
+        if: matrix.name == 'mysql'
+        env:
+          MYSQL_PWD: orm-ci-only
+        run: |
+          sh tests/tls/gen_certs.sh "$RUNNER_TEMP/my-certs" DNS:mysql
+          cd "$RUNNER_TEMP/my-certs"
+          {
+            for f in ca.pem server.pem server.key; do
+              echo "SELECT FROM_BASE64('$(base64 -w0 "$f")') INTO DUMPFILE '/var/lib/mysql-files/$f';"
+            done
+            echo "SET GLOBAL ssl_ca = '/var/lib/mysql-files/ca.pem';"
+            echo "SET GLOBAL ssl_cert = '/var/lib/mysql-files/server.pem';"
+            echo "SET GLOBAL ssl_key = '/var/lib/mysql-files/server.key';"
+            echo "ALTER INSTANCE RELOAD TLS;"
+          } | mysql -h mysql -uroot
+          echo "ORM_TEST_MYSQL_CA=$PWD/ca.pem" >> "$GITHUB_ENV"
+          echo "ORM_TEST_MYSQL_WRONG_HOST=$(getent ahostsv4 mysql | awk 'NR==1{print $1}')" >> "$GITHUB_ENV"
       - name: Configure
         run: >-
           cmake -S . -B build -G Ninja
@@ -108,26 +138,33 @@ jobs:
       ORM_TEST_MYSQL_HOST: 127.0.0.1
       ORM_TEST_MYSQL_USER: orm
       ORM_TEST_MYSQL_PASSWORD: orm-ci-only
+      # 証明書の名前は 127.0.0.1 だけなので、"localhost" での接続はホスト名の不一致になる。
+      # MariaDB の client は "localhost" を unix socket にするので "localhost." を使う。
+      ORM_TEST_PG_WRONG_HOST: localhost
+      ORM_TEST_MYSQL_WRONG_HOST: localhost.
     steps:
       - uses: actions/checkout@v7
       - name: Install packages
         run: brew install gcc@16 ninja pkgconf libpq postgresql@18 mariadb mariadb-connector-c
+      - name: Create certificates
+        run: |
+          sh tests/tls/gen_certs.sh "$RUNNER_TEMP/certs" IP:127.0.0.1
+          echo "ORM_TEST_PG_CA=$RUNNER_TEMP/certs/ca.pem" >> "$GITHUB_ENV"
+          echo "ORM_TEST_MYSQL_CA=$RUNNER_TEMP/certs/ca.pem" >> "$GITHUB_ENV"
       - name: Start PostgreSQL
         run: |
           bin="$(brew --prefix postgresql@18)/bin"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-            -keyout "$RUNNER_TEMP/server.key" -out "$RUNNER_TEMP/server.pem"
-          chmod 600 "$RUNNER_TEMP/server.key"
           LC_ALL=en_US.UTF-8 "$bin/initdb" -D "$RUNNER_TEMP/pg" -U orm -E UTF8
           LC_ALL=en_US.UTF-8 "$bin/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -w start \
-            -o "-p 5432 -k /tmp -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_cert_file=$RUNNER_TEMP/server.pem -c ssl_key_file=$RUNNER_TEMP/server.key"
+            -o "-p 5432 -k /tmp -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_cert_file=$RUNNER_TEMP/certs/server.pem -c ssl_key_file=$RUNNER_TEMP/certs/server.key"
           "$bin/createdb" -h 127.0.0.1 -U orm orm_test
       - name: Start MariaDB
         run: |
           prefix="$(brew --prefix mariadb)"
           "$prefix/bin/mariadb-install-db" --no-defaults --basedir="$prefix" --datadir="$RUNNER_TEMP/my" --auth-root-authentication-method=normal
           "$prefix/bin/mariadbd" --no-defaults --basedir="$prefix" --datadir="$RUNNER_TEMP/my" \
-            --socket=/tmp/orm-my.sock --port=3306 --bind-address=127.0.0.1 > "$RUNNER_TEMP/my.log" 2>&1 &
+            --socket=/tmp/orm-my.sock --port=3306 --bind-address=127.0.0.1 \
+            --ssl-cert="$RUNNER_TEMP/certs/server.pem" --ssl-key="$RUNNER_TEMP/certs/server.key" > "$RUNNER_TEMP/my.log" 2>&1 &
           "$prefix/bin/mariadb-admin" --no-defaults --socket=/tmp/orm-my.sock --wait=30 -uroot ping
           "$prefix/bin/mariadb" --no-defaults --socket=/tmp/orm-my.sock -uroot -e "
             CREATE DATABASE orm_test;
