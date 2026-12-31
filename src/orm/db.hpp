@@ -5,133 +5,9 @@
 #include <functional>
 #include <map>
 
-#include "orm/schema.hpp"
+#include "orm/expr.hpp"
 
 namespace orm {
-
-// SQL 断片。識別子は方言ごとに quote し、値は必ず bind する。
-struct Ident {
-  std::string name;
-};
-struct Frag {
-  std::vector<std::variant<std::string, Ident, Value>> parts;
-  Frag& add(std::string s) {
-    parts.emplace_back(std::move(s));
-    return *this;
-  }
-  Frag& id(std::string s) {
-    parts.emplace_back(Ident{std::move(s)});
-    return *this;
-  }
-  Frag& val(Value v) {
-    parts.emplace_back(std::move(v));
-    return *this;
-  }
-  Frag& add(const Frag& f) {
-    parts.insert(parts.end(), f.parts.begin(), f.parts.end());
-    return *this;
-  }
-  void render(Dialect d, std::string& sql, std::vector<Value>& params) const;
-};
-
-// T のテーブルにだけ使える条件式。別テーブルの列を where に渡すとコンパイルエラー。
-template <class T> struct Expr {
-  Frag f;
-  friend Expr operator&&(const Expr& a, const Expr& b) { return join(a, " AND ", b); }
-  friend Expr operator||(const Expr& a, const Expr& b) { return join(a, " OR ", b); }
-  friend Expr operator!(const Expr& a) {
-    Expr r;
-    r.f.add("(NOT ").add(a.f).add(")");
-    return r;
-  }
-  static Expr join(const Expr& a, const char* op, const Expr& b) {
-    Expr r;
-    r.f.add("(").add(a.f).add(op).add(b.f).add(")");
-    return r;
-  }
-};
-
-template <class T> struct Order {
-  std::string column;
-  bool desc;
-};
-template <class T> struct Assign {
-  std::string column;
-  Value value;
-};
-
-template <std::meta::info M> struct Col {
-  using Model = [:std::meta::parent_of(M):];
-  using Field = [:std::meta::type_of(M):];
-  using V = typename unwrap_optional<Field>::type;
-  static constexpr const char* name = column_name_of(M);
-
-  static Expr<Model> cmp(const char* op, const V& v) {
-    Expr<Model> e;
-    e.f.id(name).add(op).val(to_value(v));
-    return e;
-  }
-  Expr<Model> operator==(const V& v) const { return cmp(" = ", v); }
-  Expr<Model> operator!=(const V& v) const { return cmp(" <> ", v); }
-  Expr<Model> operator<(const V& v) const { return cmp(" < ", v); }
-  Expr<Model> operator<=(const V& v) const { return cmp(" <= ", v); }
-  Expr<Model> operator>(const V& v) const { return cmp(" > ", v); }
-  Expr<Model> operator>=(const V& v) const { return cmp(" >= ", v); }
-
-  Expr<Model> in(const std::vector<V>& values) const {
-    Expr<Model> e;
-    if(values.empty()) {
-      e.f.add("1 = 0");
-      return e;
-    }
-    e.f.id(name).add(" IN (");
-    for(std::size_t i = 0; i < values.size(); ++i) e.f.add(i ? ", " : "").val(to_value(values[i]));
-    e.f.add(")");
-    return e;
-  }
-  // like はパターンをそのまま使う。ユーザー入力の部分一致には contains/starts_with を使う。
-  Expr<Model> like(std::string pattern) const
-    requires std::same_as<V, std::string>
-  {
-    return cmp(" LIKE ", pattern);
-  }
-  Expr<Model> contains(std::string_view s) const
-    requires std::same_as<V, std::string>
-  {
-    return escaped_like("%" + escape(s) + "%");
-  }
-  Expr<Model> starts_with(std::string_view s) const
-    requires std::same_as<V, std::string>
-  {
-    return escaped_like(escape(s) + "%");
-  }
-  Expr<Model> is_null() const
-    requires unwrap_optional<Field>::nullable
-  {
-    Expr<Model> e;
-    e.f.id(name).add(" IS NULL");
-    return e;
-  }
-  Order<Model> asc() const { return {name, false}; }
-  Order<Model> desc() const { return {name, true}; }
-  Assign<Model> set(const Field& v) const { return {name, to_value(v)}; }
-
-private:
-  static std::string escape(std::string_view s) {
-    std::string out;
-    for(char c : s) {
-      if(c == '%' || c == '_' || c == '!') out += '!';
-      out += c;
-    }
-    return out;
-  }
-  static Expr<Model> escaped_like(std::string pattern) {
-    Expr<Model> e = cmp(" LIKE ", pattern);
-    e.f.add(" ESCAPE '!'");
-    return e;
-  }
-};
-template <std::meta::info M> inline constexpr Col<M> col{};
 
 namespace detail {
 template <class T> Frag column_list() {
@@ -139,7 +15,7 @@ template <class T> Frag column_list() {
   bool first = true;
   template for(constexpr auto m : members<T>()) {
     static constexpr const char* n = column_name_of(m);
-    f.add(first ? "" : ", ").id(n);
+    f.add(first ? "" : ", ").column(table_name<T>, n);
     first = false;
   }
   return f;
@@ -156,6 +32,7 @@ template <class T> T read_row(const std::vector<Value>& row) {
 } // namespace detail
 
 class Db;
+template <class T, class... J> class Query;
 
 // upsert の指定。on_conflict<...>() の update<...>() か do_nothing() で作る。
 template <class T> struct Conflict {
@@ -183,57 +60,6 @@ struct QueryEvent {
   std::chrono::nanoseconds elapsed;
   std::int64_t rows; // 返した行数。行を返さない文は影響行数
   bool failed;
-};
-
-template <class T> class Query {
-public:
-  explicit Query(Db& db) : db_(db) {}
-  Query& where(const Expr<T>& e) {
-    where_ = where_ ? (*where_ && e) : e;
-    return *this;
-  }
-  Query& order_by(Order<T> o) {
-    order_.push_back(std::move(o));
-    return *this;
-  }
-  Query& limit(std::int64_t n) {
-    limit_ = non_negative(n);
-    return *this;
-  }
-  Query& offset(std::int64_t n) {
-    offset_ = non_negative(n);
-    return *this;
-  }
-  // where なしの update/remove は .all() を明示しないと失敗する。
-  Query& all_rows() {
-    all_ = true;
-    return *this;
-  }
-
-  std::vector<T> all();
-  std::optional<T> first();
-  std::int64_t count();
-  template <class... A> std::int64_t update(const A&... assigns);
-  std::int64_t remove();
-
-private:
-  static std::int64_t non_negative(std::int64_t n) {
-    if(n < 0) throw Error("limit/offset must not be negative");
-    return n;
-  }
-  void add_where(Frag& f) const {
-    if(where_) f.add(" WHERE ").add(where_->f);
-  }
-  void require_where() const {
-    if(!where_ && !all_) throw Error("update/remove without where(); call all_rows() if intended");
-    // order_by/limit を無視して全件書き換えるのを防ぐ。
-    if(limit_ || offset_ || !order_.empty()) throw Error("update/remove does not support order_by/limit/offset");
-  }
-  Db& db_;
-  std::optional<Expr<T>> where_;
-  std::vector<Order<T>> order_;
-  std::optional<std::int64_t> limit_, offset_;
-  bool all_ = false;
 };
 
 class Db {
@@ -461,58 +287,7 @@ private:
   int depth_ = 0;
 };
 
-template <class T> std::vector<T> Query<T>::all() {
-  Frag f;
-  f.add("SELECT ").add(detail::column_list<T>()).add(" FROM ").id(table_name<T>);
-  add_where(f);
-  for(std::size_t i = 0; i < order_.size(); ++i) f.add(i ? ", " : " ORDER BY ").id(order_[i].column).add(order_[i].desc ? " DESC" : " ASC");
-  if(limit_)
-    f.add(" LIMIT ").val(*limit_);
-  else if(offset_ && db_.dialect() == Dialect::sqlite)
-    f.add(" LIMIT -1");
-  else if(offset_ && db_.dialect() == Dialect::mysql)
-    f.add(" LIMIT 18446744073709551615");
-  if(offset_) f.add(" OFFSET ").val(*offset_);
-  std::vector<T> out;
-  for(auto& row : db_.run(f).rows) out.push_back(detail::read_row<T>(row));
-  return out;
-}
-
-template <class T> std::optional<T> Query<T>::first() {
-  auto saved = limit_;
-  limit_ = 1;
-  auto rows = all();
-  limit_ = saved;
-  if(rows.empty()) return std::nullopt;
-  return std::move(rows.front());
-}
-
-template <class T> std::int64_t Query<T>::count() {
-  Frag f;
-  f.add("SELECT COUNT(*) FROM ").id(table_name<T>);
-  add_where(f);
-  return from_value<std::int64_t>(db_.run(f).rows.at(0).at(0));
-}
-
-template <class T> template <class... A> std::int64_t Query<T>::update(const A&... assigns) {
-  static_assert(sizeof...(A) > 0 && (std::same_as<A, Assign<T>> && ...), "update() takes col<...>.set(value)");
-  require_where();
-  Frag f;
-  f.add("UPDATE ").id(table_name<T>).add(" SET ");
-  bool first = true;
-  ((f.add(first ? "" : ", ").id(assigns.column).add(" = ").val(assigns.value), first = false), ...);
-  add_where(f);
-  return db_.run(f).affected;
-}
-
-template <class T> std::int64_t Query<T>::remove() {
-  require_where();
-  Frag f;
-  f.add("DELETE FROM ").id(table_name<T>);
-  add_where(f);
-  return db_.run(f).affected;
-}
-
 } // namespace orm
 
 #include "orm/pool.hpp"
+#include "orm/query.hpp"

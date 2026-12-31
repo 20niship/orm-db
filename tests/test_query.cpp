@@ -131,3 +131,36 @@ TEST_CASE("upsert は衝突した行を更新するか、何もしない") {
     }
   }
 }
+
+TEST_CASE("join した別テーブルの列で絞り込み、並べる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(Author{0, "a@example.com", "a", Role::admin});
+      const auto b = db.insert(Author{0, "b@example.com", "b", Role::member});
+      const auto c = db.insert(Author{0, "c@example.com", "c", Role::member});
+      db.insert_many(std::vector<Article>{{0, a.id, "x", 1}, {0, a.id, "y", 5}, {0, b.id, "z", 3}});
+
+      // 親から子へ
+      const auto liked = db.from<Author>().inner_join<^^Article::author_id>().where(col<^^Article::likes> > 2).order_by(col<^^Article::likes>.desc()).all();
+      REQUIRE(liked.size() == 2);
+      CHECK(liked[0].id == a.id);
+      CHECK(liked[1].id == b.id);
+      // 子から親へ。同じ名前の列 (id) があっても曖昧にならない。
+      const auto by_admin = db.from<Article>().inner_join<^^Article::author_id>().where(col<^^Author::role> == Role::admin && col<^^Article::id> > 0).all();
+      CHECK(by_admin.size() == 2);
+      // left join は相手がない行も残す。
+      CHECK(db.from<Author>().left_join<^^Article::author_id>().count() == 4);
+      CHECK(db.from<Author>().inner_join<^^Article::author_id>().count() == 3);
+      const auto either = db.from<Author>().left_join<^^Article::author_id>().where(col<^^Author::id> == c.id || col<^^Article::title> == "z").order_by(col<^^Author::id>.asc()).all();
+      REQUIRE(either.size() == 2);
+      CHECK(either[1].id == c.id);
+      // join 前の条件は引き継ぐ。
+      auto members = db.from<Author>();
+      members.where(col<^^Author::role> == Role::member);
+      CHECK(members.inner_join<^^Article::author_id>().all().size() == 1);
+      CHECK(members.all().size() == 2);
+    }
+  }
+}

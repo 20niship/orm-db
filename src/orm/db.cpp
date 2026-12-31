@@ -2,12 +2,27 @@
 
 namespace orm {
 
+Frag detail::select_sql(const char* table, const Frag& list, const QueryState& s, Dialect d) {
+  Frag f;
+  f.add("SELECT ").add(list).add(" FROM ").id(table).add(s.joins);
+  if(s.where) f.add(" WHERE ").add(*s.where);
+  for(std::size_t i = 0; i < s.order.size(); ++i) f.add(i ? ", " : " ORDER BY ").add(s.order[i]);
+  if(s.limit)
+    f.add(" LIMIT ").val(*s.limit);
+  else if(s.offset && d == Dialect::sqlite)
+    f.add(" LIMIT -1");
+  else if(s.offset && d == Dialect::mysql)
+    f.add(" LIMIT 18446744073709551615");
+  if(s.offset) f.add(" OFFSET ").val(*s.offset);
+  return f;
+}
+
 void Frag::render(Dialect d, std::string& sql, std::vector<Value>& params) const {
   for(auto& p : parts) {
     if(auto* s = std::get_if<std::string>(&p))
       sql += *s;
     else if(auto* i = std::get_if<Ident>(&p))
-      sql += quote_ident(d, i->name);
+      sql += (i->table.empty() ? "" : quote_ident(d, i->table) + '.') + quote_ident(d, i->name);
     else
       sql += '?', params.push_back(std::get<Value>(p));
   }
