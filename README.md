@@ -362,9 +362,9 @@ cmake --build build && ctest --test-dir build
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
-| 本物の MySQL サーバー | 未検証 (CI の `linux (mysql)` で確認する) |
-| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan) | 現在の構成では未検証 |
-| macOS の CI | 未検証 (サーバーの起動手順は手元で確認) |
+| 本物の MySQL 8.4 サーバー (CI) | 成功 |
+| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan) | 成功 |
+| macOS の CI | 成功 |
 | Windows | 未検証 |
 | 高負荷・長時間運用 | 未検証 |
 
@@ -416,7 +416,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | 0-4 (済) | snapshot に版番号 | `serialize` / `parse` | 版番号のない旧 snapshot を読める |
 | 0-5 (済) | `src/orm/` と `src/drv/` へ移動、`.cpp` 分割 | CMake を `orm`、`orm_sqlite` などの target にする | 既存テストがそのまま通る |
 | 0-6 (済) | compile fail テスト | `tests/compile_fail/` | 別テーブルの列、型違い、実行時文字列 (`std::string` と `const char*`) の 4 件 |
-| 0-7 (実装済、CI 未確認) | CI の拡張 | macOS、本物の MySQL、ASan / UBSan | 全 job が通る |
+| 0-7 (済) | CI の拡張 | macOS、本物の MySQL、ASan / UBSan | 全 job が通る |
 | 0-8 (済) | TLS の拒否テスト | `tests/test_tls.cpp`、driver の接続設定 | 不正な証明書で接続に失敗する |
 
 #### phase 1: 型と制約
