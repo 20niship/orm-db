@@ -112,3 +112,104 @@ TEST_CASE("related の SQL の回数は行数に比例しない") {
     }
   }
 }
+
+TEST_CASE("connect は重複を無視し、disconnect は指定した関連だけを消す") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(User{0, "a@example.com", "a"});
+      const auto b = db.insert(User{0, "b@example.com", "b"});
+      const auto x = db.insert(Tag{0, "x"});
+      const auto y = db.insert(Tag{0, "y"});
+
+      db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, x);
+      db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, x);
+      db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, y);
+      db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(b, x);
+      CHECK(db.from<UserTag>().count() == 3);
+      // 中間テーブルの追加の列は DB の DEFAULT になる。
+      CHECK(db.from<UserTag>().first()->weight == 7);
+      // 重複は PostgreSQL の transaction も失敗させない。
+      db.transaction([&] {
+        db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, x);
+        db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(b, y);
+      });
+      CHECK(db.from<UserTag>().count() == 4);
+
+      // 逆向きも読める。
+      const auto users = db.related<^^UserTag::tag_id, ^^UserTag::user_id>(std::vector{x});
+      CHECK(names(users.at(x.id)) == Names{"a", "b"});
+
+      CHECK(db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(a, x) == 1);
+      CHECK(db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(a, x) == 0);
+      CHECK(db.from<UserTag>().count() == 3);
+      CHECK(db.from<User>().count() == 2);
+      CHECK(db.from<Tag>().count() == 2);
+    }
+  }
+}
+
+TEST_CASE("存在しない行への connect は ForeignKeyViolation で、何も残らない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(User{0, "a@example.com", "a"});
+      const auto x = db.insert(Tag{0, "x"});
+      const User no_user{a.id + 100, "", ""};
+      const Tag no_tag{x.id + 100, ""};
+      CHECK_THROWS_AS((db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, no_tag)), orm::ForeignKeyViolation);
+      CHECK_THROWS_AS((db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(no_user, x)), orm::ForeignKeyViolation);
+      // transaction の中では先の connect も戻る。
+      CHECK_THROWS_AS(db.transaction([&] {
+        db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, x);
+        db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(a, no_tag);
+      }),
+                      orm::ForeignKeyViolation);
+      CHECK(db.from<UserTag>().count() == 0);
+      CHECK(db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(no_user, no_tag) == 0);
+    }
+  }
+}
+
+TEST_CASE("同じテーブル同士の多対多は向きを区別する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(User{0, "a@example.com", "a"});
+      const auto b = db.insert(User{0, "b@example.com", "b"});
+      db.connect<^^Follow::follower_id, ^^Follow::followee_id>(a, b);
+      const auto following = db.related<^^Follow::follower_id, ^^Follow::followee_id>(std::vector{a, b});
+      CHECK(following.size() == 1);
+      CHECK(names(following.at(a.id)) == Names{"b"});
+      const auto followers = db.related<^^Follow::followee_id, ^^Follow::follower_id>(std::vector{a, b});
+      CHECK(followers.size() == 1);
+      CHECK(names(followers.at(b.id)) == Names{"a"});
+      CHECK(db.disconnect<^^Follow::follower_id, ^^Follow::followee_id>(b, a) == 0);
+      CHECK(db.disconnect<^^Follow::follower_id, ^^Follow::followee_id>(a, b) == 1);
+    }
+  }
+}
+
+TEST_CASE("文字列キーの関連は injection 文字列でも値として扱う") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const n::Doc doc{"'; DROP TABLE \"rel_Doc\"; --"};
+      const n::Label label{"x' OR '1'='1"}, safe{"safe"};
+      db.insert(doc);
+      db.insert(label);
+      db.insert(safe);
+      db.connect<^^n::DocLabel::doc, ^^n::DocLabel::label>(doc, label);
+      db.connect<^^n::DocLabel::doc, ^^n::DocLabel::label>(doc, safe);
+      const auto labels = db.related<^^n::DocLabel::doc, ^^n::DocLabel::label>(std::vector{doc});
+      CHECK(labels.at(doc.slug).size() == 2);
+      CHECK(db.disconnect<^^n::DocLabel::doc, ^^n::DocLabel::label>(doc, label) == 1);
+      CHECK(db.from<n::DocLabel>().count() == 1);
+      CHECK(db.from<n::Doc>().count() == 1);
+    }
+  }
+}

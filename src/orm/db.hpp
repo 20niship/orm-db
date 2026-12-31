@@ -246,6 +246,25 @@ public:
         if(auto it = targets.find(link.[:B:]); it != targets.end()) out[key].push_back(it->second);
     return out;
   }
+  // 関連を追加する。すでにあれば何もしない。存在しない行との関連は ForeignKeyViolation。
+  template <std::meta::info A, std::meta::info B> void connect(const detail::Referenced<A>& a, const detail::Referenced<B>& b) {
+    detail::check_join_table<A, B>();
+    static constexpr const char* table = table_name<typename Col<A>::Model>;
+    const std::vector<const char*> cols{Col<A>::name, Col<B>::name};
+    Frag f = insert_frag(table, cols, {to_value(a.[:detail::referenced_key<A>():]), to_value(b.[:detail::referenced_key<B>():])});
+    add_on_conflict(f, table, cols, {});
+    run(f);
+  }
+  // 関連を削除する。戻り値は削除した行数 (関連がなければ 0)。両側の行は残る。
+  template <std::meta::info A, std::meta::info B> std::int64_t disconnect(const detail::Referenced<A>& a, const detail::Referenced<B>& b) {
+    detail::check_join_table<A, B>();
+    Frag f;
+    f.add("DELETE FROM ").id(table_name<typename Col<A>::Model>);
+    f.add(" WHERE ").id(Col<A>::name).add(" = ").val(to_value(a.[:detail::referenced_key<A>():]));
+    f.add(" AND ").id(Col<B>::name).add(" = ").val(to_value(b.[:detail::referenced_key<B>():]));
+    return run(f).affected;
+  }
+
   // ---- transaction (入れ子は SAVEPOINT)。例外で rollback ----
   template <class F> void transaction(F&& body) { transaction(TxOptions{}, body); }
   // retries を指定すると body は複数回実行される。isolation と retries は一番外側でだけ指定できる。
