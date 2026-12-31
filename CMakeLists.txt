@@ -37,6 +37,7 @@ orm_library(core
   src/drv/postgres/introspect.cpp
   src/drv/sqlite/introspect.cpp
   src/orm/introspect/catalog.cpp
+  src/orm/introspect/codegen.cpp
   src/orm/migrate/cli.cpp
   src/orm/migrate/ddl.cpp
   src/orm/migrate/diff.cpp

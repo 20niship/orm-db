@@ -30,6 +30,8 @@ PostgresDriver::PostgresDriver(const std::string& conninfo) : conn_(open(conninf
   try {
     exec("SET TIME ZONE 'UTC'");
     exec("SET DateStyle TO ISO, YMD");
+    // DDL の文字列リテラルで backslash を文字として扱う (off だと引用符の外に出られる)。
+    exec("SET standard_conforming_strings = on");
   } catch(...) {
     PQfinish(conn_);
     throw;

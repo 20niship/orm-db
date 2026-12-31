@@ -1,8 +1,10 @@
 #include "orm/migrate/cli.hpp"
 
+#include <fstream>
 #include <iostream>
 #include <set>
 
+#include "orm/introspect/codegen.hpp"
 #include "orm/migrate/runner.hpp"
 
 namespace orm::migrate::detail {
@@ -26,8 +28,21 @@ int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::f
     std::set<std::string> applied;
     for(auto& r : db.run("SELECT name FROM _orm_migrations WHERE applied = 1").rows) applied.insert(std::get<std::string>(r[0]));
     for(auto& p : list(dir)) std::cout << (applied.contains(p.filename().string()) ? "applied  " : "pending  ") << p.filename().string() << '\n';
+  } else if(cmd == "pull" && argc == 3) {
+    const auto out = std::filesystem::path(argv[2]) / "models.hpp";
+    // 手で直したファイルを上書きしない。
+    if(std::filesystem::exists(out)) throw Error(out.string() + " already exists");
+    Db db(connect());
+    auto report = introspect::read(db);
+    const std::string text = introspect::header(report.schema, db.dialect(), report.warnings);
+    std::filesystem::create_directories(argv[2]);
+    std::ofstream file(out, std::ios::binary);
+    file << text;
+    if(!file.flush()) throw Error("cannot write " + out.string());
+    for(auto& w : report.warnings) std::cerr << "warning: " << w << '\n';
+    std::cout << "created " << out.string() << '\n';
   } else {
-    std::cerr << "usage: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status\n";
+    std::cerr << "usage: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status | pull <dir>\n";
     return 2;
   }
   return 0;
