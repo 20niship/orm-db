@@ -33,7 +33,7 @@ template <class T> T read_row(const std::vector<Value>& row) {
 // references() を持つメンバの参照先メンバと、その struct。
 template <std::meta::info Fk> consteval std::meta::info referenced_key() {
   static_assert(find_attr(Fk, Attr::references).has_value(), "relation needs a member with references()");
-  return find_attr(Fk, Attr::references)->target;
+  return referenced_member(Fk);
 }
 template <std::meta::info Fk> using Referenced = [:std::meta::parent_of(referenced_key<Fk>()):];
 // relation はキーを C++ の値で受け渡すので、FK と参照先の幅が違うと切り詰められて別の行が返る。
@@ -201,7 +201,7 @@ public:
   // ---- relation (N+1 を避けるため IN でまとめて読む) ----
   // Fk は references() を持つメンバ。戻り値は参照先キー -> 親。
   template <std::meta::info Fk, class Child> auto parents(const std::vector<Child>& children) {
-    static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    static constexpr std::meta::info Key = detail::referenced_key<Fk>();
     detail::check_key_type<Fk>();
     using Parent = [:std::meta::parent_of(Key):];
     using K = typename Col<Key>::V;
@@ -226,7 +226,7 @@ public:
   }
   // 戻り値は親キー -> 子の一覧。
   template <std::meta::info Fk, class Parent> auto children(const std::vector<Parent>& parents) {
-    static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    static constexpr std::meta::info Key = detail::referenced_key<Fk>();
     detail::check_key_type<Fk>();
     using Child = typename Col<Fk>::Model;
     using K = typename Col<Key>::V;

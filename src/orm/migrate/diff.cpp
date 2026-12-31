@@ -77,7 +77,7 @@ const Table* find(const Schema& s, std::string_view name) {
   return nullptr;
 }
 
-// 参照される側を先に並べる。循環参照は未対応。
+// 参照される側を先に並べる。循環参照は、どれか 1 つを先に置いて切る。
 std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
   std::vector<const Table*> out;
   std::set<std::string> pending;
@@ -89,7 +89,10 @@ std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
       const bool ready = std::ranges::all_of(t->columns, [&](const Column& c) { return c.ref_table == t->name || !pending.contains(c.ref_table); });
       if(ready) out.push_back(t), pending.erase(t->name);
     }
-    if(out.size() == before) throw Error("circular foreign keys are not supported");
+    if(out.size() == before) {
+      const Table* first = *std::ranges::find_if(in, [&](const Table* t) { return pending.contains(t->name); });
+      out.push_back(first), pending.erase(first->name);
+    }
   }
   return out;
 }
@@ -344,13 +347,20 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   std::ranges::move(add_keys, std::back_inserter(out));
   for(auto& [name, i] : new_ix)
     if(find(old, i.table) && !rebuild.contains(i.table) && !has_same(old_ix, name, i)) create_index(name, i);
+  // まだ作っていないテーブル。循環する FK は、全部作った後で追加する (SQLite は CREATE TABLE に含める)。
+  std::set<std::string> later;
+  for(auto* t : created) later.insert(t->name);
+  std::vector<std::string> cycle_fks;
   for(auto* t : sorted(created)) {
-    // 自テーブルの unique 列への FK は、index を作った後で追加する (SQLite は CREATE TABLE に含める)。
+    later.erase(t->name);
+    // 自テーブルの unique 列への FK も、index を作った後で追加する。
     Table table = *t;
     std::vector<std::string> self_fks;
     for(auto& c : table.columns) {
-      if(sqlite || c.ref_table != table.name || table.find(c.ref_column)->pk) continue;
-      self_fks.push_back("ALTER TABLE " + g.q(table.name) + " ADD " + g.fk(table.name, c));
+      if(sqlite || c.ref_table.empty()) continue;
+      const bool self = c.ref_table == table.name && !table.find(c.ref_column)->pk;
+      if(!self && !later.contains(c.ref_table)) continue;
+      (self ? self_fks : cycle_fks).push_back("ALTER TABLE " + g.q(table.name) + " ADD " + g.fk(table.name, c));
       c.ref_table.clear();
       c.composite = true; // MySQL の列の型を index を付けられるもののままにする
     }
@@ -359,6 +369,7 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       if(i.table == table.name) create_index(name, i);
     std::ranges::move(self_fks, std::back_inserter(out));
   }
+  std::ranges::move(cycle_fks, std::back_inserter(out));
   keep(add_fks);
   keep(drop_cols);
   // 列の追加と型変更の後で CHECK を付ける。新規テーブルは CREATE TABLE に含めている。
@@ -401,6 +412,16 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   }
 
   auto drops = sorted(dropped);
+  // 循環する FK は、テーブルを削除する前に外す。
+  if(!sqlite) {
+    std::set<std::string> pending;
+    for(auto* t : drops) pending.insert(t->name);
+    for(auto* t : drops) {
+      pending.erase(t->name);
+      for(auto& c : t->columns)
+        if(pending.contains(c.ref_table)) out.push_back(g.drop_foreign_key(t->name, DdlDialect::fk_name(t->name, c)));
+    }
+  }
   std::ranges::reverse(drops);
   for(auto* t : drops) out.push_back("DROP TABLE " + g.q(t->name));
 

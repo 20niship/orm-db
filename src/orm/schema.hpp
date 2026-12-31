@@ -44,6 +44,13 @@ consteval Attr default_sql(const char* s) {
 consteval Attr references(std::meta::info column, OnDelete on_delete = OnDelete::no_action) {
   return {Attr::references, 0, {}, column, on_delete};
 }
+// まだ定義していない struct を参照する場合 (循環 FK)。struct B; と前方宣言して references(^^B, "id") と書く。
+consteval Attr references(std::meta::info type, const char* column, OnDelete on_delete = OnDelete::no_action) {
+  Attr a = detail::with_text(Attr::references, column);
+  a.target = std::meta::dealias(type);
+  a.on_delete = on_delete;
+  return a;
+}
 consteval Attr renamed_from(const char* s) {
   return detail::with_text(Attr::renamed_from, s);
 }
@@ -84,6 +91,17 @@ consteval const char* column_name_of(std::meta::info member) {
 }
 
 template <class T> inline constexpr const char* table_name = table_name_of(^^T);
+
+namespace detail {
+// references() の参照先のメンバ。型と列名で指定した場合は、ここで (定義が揃ってから) 探す。
+consteval std::meta::info referenced_member(std::meta::info m) {
+  const Attr a = *find_attr(m, Attr::references);
+  if(!std::meta::is_type(a.target)) return a.target;
+  for(auto member : std::meta::nonstatic_data_members_of(a.target, std::meta::access_context::unchecked()))
+    if(std::string_view(column_name_of(member)) == std::string_view(a.text)) return member;
+  throw "references() names an unknown column";
+}
+} // namespace detail
 
 // ---- 実行時のスキーマ表現 (migration が使う) ----
 
@@ -139,8 +157,8 @@ consteval StaticColumn describe(std::meta::info m) {
           find_attr(m, Attr::index).has_value(),
           len ? len->number : 0,
           text(Attr::default_sql),
-          ref ? table_name_of(std::meta::parent_of(ref->target)) : "",
-          ref ? column_name_of(ref->target) : "",
+          ref ? table_name_of(std::meta::parent_of(referenced_member(m))) : "",
+          ref ? column_name_of(referenced_member(m)) : "",
           text(Attr::renamed_from),
           ref ? ref->on_delete : OnDelete::no_action};
 }

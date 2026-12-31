@@ -150,7 +150,7 @@ private:
   }
   template <std::meta::info Fk> auto join(const char* kind) const {
     static_assert(find_attr(Fk, Attr::references).has_value(), "join needs a member with references()");
-    static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    static constexpr std::meta::info Key = detail::referenced_member(Fk);
     using Child = [:std::meta::parent_of(Fk):];
     using Parent = [:std::meta::parent_of(Key):];
     static_assert(has<Child> != has<Parent>, "join needs exactly one of the two tables already in the query (no self join)");
