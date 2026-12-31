@@ -225,6 +225,7 @@ public:
   Driver& driver() { return *driver_; }
   Dialect dialect() const { return driver_->dialect(); }
   bool healthy() const { return depth_ == 0 && driver_->ok(); }
+  bool in_transaction() const { return depth_ > 0; }
   // SQL 文だけを渡す。bind 値は秘密情報を含みうるので渡さない。
   std::function<void(std::string_view)> log;
 

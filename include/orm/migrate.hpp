@@ -405,6 +405,8 @@ inline std::optional<std::filesystem::path> generate(const std::filesystem::path
 // SQLite/PostgreSQL は 1 migration = 1 transaction。MySQL の DDL は rollback できないので、
 // 途中で失敗した migration は applied=0 で残り、手で直すまで以降を拒否する。
 inline std::vector<std::string> apply(Db& db, const std::filesystem::path& dir) {
+  // transaction 内では SQLite の PRAGMA foreign_keys = OFF が無視され、テーブル作り直しで子行が消える。
+  if(db.in_transaction()) throw Error("apply() cannot be called inside a transaction");
   const Dialect d = db.dialect();
   detail::ensure_history(db);
 
