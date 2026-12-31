@@ -102,7 +102,7 @@ public:
 
   Driver& driver() { return *driver_; }
   Dialect dialect() const { return driver_->dialect(); }
-  bool healthy() const { return depth_ == 0 && driver_->ok(); }
+  bool healthy() const { return depth_ == 0 && driver_->ok() && !driver_->tx_open(); }
   bool in_transaction() const { return depth_ > 0; }
   // 実行した文ごとに呼ぶ (失敗した文も)。hook が投げた例外は捨てる。
   std::function<void(const QueryEvent&)> on_query;

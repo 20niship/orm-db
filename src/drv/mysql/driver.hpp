@@ -27,6 +27,8 @@ public:
   bool upsert_row_alias() const override { return !mariadb_ && mysql_get_server_version(conn_) >= 80019; }
 
   bool tx_active() const override { return !rolled_back_; }
+  // autocommit を切った接続も、次の文から transaction になるので含める。
+  bool tx_open() const override { return (conn_->server_status & SERVER_STATUS_IN_TRANS) || !(conn_->server_status & SERVER_STATUS_AUTOCOMMIT); }
   // MySQL は SELECT だけ、MariaDB はすべての文に効く。
   void set_statement_timeout(std::chrono::milliseconds timeout) override;
 

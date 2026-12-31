@@ -25,6 +25,7 @@ add_library(orm INTERFACE)
 add_library(orm::orm ALIAS orm)
 
 orm_library(core
+  src/orm/async.cpp
   src/orm/codec.cpp
   src/orm/core.cpp
   src/orm/db.cpp
@@ -116,7 +117,7 @@ if(ORM_BUILD_TESTS)
   add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_types.cpp tests/test_query.cpp tests/test_tls.cpp
     tests/test_review.cpp tests/test_strategy.cpp tests/test_relation.cpp tests/test_rollback.cpp
     tests/test_primary_key.cpp tests/test_circular.cpp tests/test_insert.cpp
-    tests/test_migration_safety.cpp tests/test_introspect.cpp)
+    tests/test_migration_safety.cpp tests/test_introspect.cpp tests/test_async.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
   # pull の出力をテストの中でコンパイルするために使う。
@@ -162,6 +163,7 @@ if(ORM_BUILD_TESTS)
   orm_compile_fail(lossy_aggregate_comparison "use of deleted function")
   orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")
   orm_compile_fail(runtime_sql_pointer "call to consteval function 'orm::Sql\\(input\\)' is not a constant expression")
+  orm_compile_fail(async_return_query "run\\(\\) must not return a Task or a Query")
 
   if(ORM_WITH_SQLITE)
     add_executable(blog_example examples/blog.cpp)
