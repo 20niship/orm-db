@@ -33,9 +33,15 @@ template <class T> T read_row(const std::vector<Value>& row) {
 // references() を持つメンバの参照先メンバと、その struct。
 template <std::meta::info Fk> consteval std::meta::info referenced_key() {
   static_assert(find_attr(Fk, Attr::references).has_value(), "relation needs a member with references()");
-  return find_attr(Fk, Attr::references)->target;
+  return referenced_member(Fk);
 }
 template <std::meta::info Fk> using Referenced = [:std::meta::parent_of(referenced_key<Fk>()):];
+// relation はキーを C++ の値で受け渡すので、FK と参照先の幅が違うと切り詰められて別の行が返る。
+template <std::meta::info Fk> consteval void check_key_type() {
+  using F = typename Col<Fk>::V;
+  using K = typename Col<referenced_key<Fk>()>::V;
+  static_assert(std::same_as<F, K> || (std::integral<F> && std::integral<K> && sizeof(F) == sizeof(K)), "the foreign key and the referenced member must have the same type");
+}
 // J の主キーが a と b の 2 つだけか。
 template <class J> consteval bool primary_key_is(std::meta::info a, std::meta::info b) {
   for(auto m : members<J>())
@@ -47,6 +53,8 @@ template <std::meta::info A, std::meta::info B> consteval void check_join_table(
   static_assert(A != B && std::meta::parent_of(A) == std::meta::parent_of(B), "many-to-many needs two different members of one join table");
   using J = [:std::meta::parent_of(A):];
   static_assert(primary_key_is<J>(A, B), "the two foreign keys must be the composite primary key of the join table");
+  check_key_type<A>();
+  check_key_type<B>();
 }
 } // namespace detail
 
@@ -110,23 +118,55 @@ public:
   // ---- CRUD ----
   template <class T> Query<T> from() { return Query<T>(*this); }
 
-  // 挿入して、DB が採番・補完した値を含む行を返す (MySQL は自動採番 id のみ補完)。
+  // 挿入して、DB が採番・補完した値を含む行を返す。MySQL は、DEFAULT に任せた列があれば主キーで読み直す
+  // (SELECT の権限が要る)。主キー自体を DEFAULT に任せた行は読み直せない。
   template <class T> T insert(T row) {
     std::vector<const char*> cols;
     std::vector<Value> values;
     insert_values(row, cols, values);
     Frag f = insert_frag(table_name<T>, cols, values);
-    if(dialect() == Dialect::mysql) {
-      Rows r = run(f);
+    if(dialect() != Dialect::mysql) {
+      f.add(" RETURNING ").add(detail::column_list<T>());
+      return detail::read_row<T>(run(f).rows.at(0));
+    }
+    bool defaulted = false, has_key = false, key_known = true;
+    template for(constexpr auto m : members<T>()) {
+      static constexpr auto c = detail::describe(m);
+      const bool omitted = !std::ranges::contains(cols, static_cast<const char*>(c.name));
+      if constexpr(c.pk) has_key = true;
+      if constexpr(!c.auto_inc) {
+        defaulted = defaulted || omitted;
+        if constexpr(c.pk) key_known = key_known && !omitted;
+      }
+    }
+    const auto execute = [&] {
+      const Rows r = run(f);
       template for(constexpr auto m : members<T>()) {
         static constexpr auto c = detail::describe(m);
         if constexpr(c.auto_inc)
           if(row.[:m:] == 0) row.[:m:] = static_cast<typename[:std::meta::type_of(m):]>(r.last_id);
       }
+    };
+    if(!defaulted || !has_key || !key_known) {
+      execute();
       return row;
     }
-    f.add(" RETURNING ").add(detail::column_list<T>());
-    return detail::read_row<T>(run(f).rows.at(0));
+    // 読み直すまで、他の接続が行を変えられないようにする。
+    transaction([&] {
+      execute();
+      Frag select;
+      select.add("SELECT ").add(detail::column_list<T>()).add(" FROM ").id(table_name<T>);
+      const char* separator = " WHERE ";
+      template for(constexpr auto m : members<T>()) {
+        static constexpr auto c = detail::describe(m);
+        if constexpr(c.pk) {
+          select.add(separator).id(c.name).add(" = ").val(to_value(row.[:m:]));
+          separator = " AND ";
+        }
+      }
+      row = detail::read_row<T>(run(select).rows.at(0));
+    });
+    return row;
   }
 
   // 複数行の VALUES でまとめて挿入する。全体が 1 transaction。
@@ -193,7 +233,8 @@ public:
   // ---- relation (N+1 を避けるため IN でまとめて読む) ----
   // Fk は references() を持つメンバ。戻り値は参照先キー -> 親。
   template <std::meta::info Fk, class Child> auto parents(const std::vector<Child>& children) {
-    static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    static constexpr std::meta::info Key = detail::referenced_key<Fk>();
+    detail::check_key_type<Fk>();
     using Parent = [:std::meta::parent_of(Key):];
     using K = typename Col<Key>::V;
     std::vector<K> keys;
@@ -217,7 +258,8 @@ public:
   }
   // 戻り値は親キー -> 子の一覧。
   template <std::meta::info Fk, class Parent> auto children(const std::vector<Parent>& parents) {
-    static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    static constexpr std::meta::info Key = detail::referenced_key<Fk>();
+    detail::check_key_type<Fk>();
     using Child = typename Col<Fk>::Model;
     using K = typename Col<Key>::V;
     std::vector<K> keys;
@@ -281,7 +323,7 @@ public:
   // 採番 id を返すため、子は 1 行ずつ挿入する。
   template <std::meta::info Fk> auto create_with(const detail::Referenced<Fk>& parent, std::vector<typename Col<Fk>::Model> children) {
     static constexpr std::meta::info Key = detail::referenced_key<Fk>();
-    static_assert(std::same_as<typename Col<Fk>::V, typename Col<Key>::V>, "the foreign key and the referenced member must have the same type");
+    detail::check_key_type<Fk>();
     std::pair<detail::Referenced<Fk>, std::vector<typename Col<Fk>::Model>> out;
     transaction([&] {
       out.first = insert(parent);

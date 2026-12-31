@@ -1,0 +1,34 @@
+V 2
+T "Account"
+C "id" 2 0 1 1 0 0 0 "" "" "" 0 0 0 0
+C "email" 4 0 0 0 1 0 128 "" "" "" 0 0 0 0
+C "name" 4 0 0 0 0 0 64 "" "" "" 0 0 0 0
+C "age" 1 0 0 0 0 0 0 "0" "" "" 0 0 0 0
+C "active" 0 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "big" 2 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "score" 3 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "bio" 4 1 0 0 0 0 0 "" "" "" 0 0 0 0
+C "avatar" 5 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "created_at" 6 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "local_at" 7 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "birthday" 8 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "alarm" 9 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "role" 10 0 0 0 0 0 0 "" "" "" 0 0 0 2 "member" "admin"
+C "balance" 11 0 0 0 0 0 0 "" "" "" 0 12 2 0
+C "public_id" 12 0 0 0 0 0 0 "" "" "" 0 0 0 0
+C "settings" 13 1 0 0 0 0 0 "" "" "" 0 0 0 0
+C "code" 2 1 0 0 1 0 0 "" "" "" 0 0 0 0
+C "invited_by" 2 1 0 0 0 0 0 "" "Account" "code" 2 0 0 0
+I 0 2 "name" "age"
+T "Article"
+C "id" 2 0 1 1 0 0 0 "" "" "" 0 0 0 0
+C "author_id" 2 0 0 0 0 1 0 "" "Account" "id" 1 0 0 0
+C "title" 4 0 0 0 0 0 128 "" "" "" 0 0 0 0
+C "state" 4 1 0 0 0 0 0 "'draft'" "" "" 0 0 0 0
+I 1 2 "author_id" "title"
+T "Label"
+C "id" 2 0 1 0 0 0 0 "" "" "" 0 0 0 0
+C "name" 4 0 0 0 1 0 64 "" "" "" 0 0 0 0
+T "ArticleLabel"
+C "article_id" 2 0 1 0 0 0 0 "" "Article" "id" 1 0 0 0
+C "label_id" 2 0 1 0 0 0 0 "" "Label" "id" 1 0 0 0

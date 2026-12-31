@@ -1,4 +1,4 @@
-// アプリに数行で組み込む CLI: generate <name> [--allow-destructive] | apply | status
+// アプリに数行で組み込む CLI: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status
 #pragma once
 #include <filesystem>
 #include <functional>
