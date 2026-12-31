@@ -182,10 +182,9 @@ template <class T, class... J> std::vector<T> Query<T, J...>::all() {
 }
 
 template <class T, class... J> std::optional<T> Query<T, J...>::first() {
-  const auto saved = s_.limit;
-  s_.limit = 1;
-  auto rows = all();
-  s_.limit = saved;
+  Query q = *this; // all() が例外を投げても、このクエリの limit を変えない
+  q.s_.limit = std::min<std::int64_t>(s_.limit.value_or(1), 1);
+  auto rows = q.all();
   if(rows.empty()) return std::nullopt;
   return std::move(rows.front());
 }
@@ -201,8 +200,8 @@ template <class T, class... J> std::int64_t Query<T, J...>::count() {
     Frag list;
     if(s.distinct)
       list = detail::column_list<T>();
-    else
-      list.add("1");
+    else // SQLite は、group by のない having には集計の select が必要
+      list.add(s.group.parts.empty() ? "COUNT(*)" : "1");
     f.add("SELECT COUNT(*) FROM (").add(detail::select_sql(table_name<T>, list, s, db_.dialect())).add(") AS orm_count");
   } else {
     f.add("SELECT COUNT(*) FROM ").id(table_name<T>).add(s_.joins);

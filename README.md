@@ -375,7 +375,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 16 件、うち doctest 57 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 と 2 の変更は CI で未確認である。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 16 件、うち doctest 58 ケース)。phase 2 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -406,7 +406,6 @@ cmake --build build && ctest --test-dir build
 
 ### 本番投入の前に
 
-- phase 1 と 2 の変更は、本物の MySQL サーバーと Linux では未確認である。特に MySQL 向けの upsert 構文 (行の別名) と `max_execution_time` は MariaDB では通らない経路である。
 - `migrate::apply()` は transaction 内では例外になる。
 - 値が変わる数値の変換 (`col<^^User::id> == 1.5`、`int64_t` の値と `int` の列の比較や `set`) はコンパイルエラーになる。
 - NULL は昇順で先頭、降順で末尾に並ぶ (PostgreSQL では `NULLS FIRST` / `NULLS LAST` を付けて揃える)。生SQL の並びは DB の既定のままになる。
@@ -495,7 +494,7 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜2 は実装済みで、phase 1 と 2 は CI での確認が残っている。phase 3 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜2 は実装済みで、CI で確認した。phase 3 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |

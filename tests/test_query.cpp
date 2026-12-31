@@ -399,3 +399,23 @@ TEST_CASE("statement timeout は長い文を中断し、Pool へ返すと解除�
     }
   }
 }
+
+TEST_CASE("first() はクエリを変えず、group by のない having の count() は 3 DB で同じ") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      for(const auto* email : {"a@example.com", "b@example.com"}) db.insert(Author{0, email, "a", Role::member});
+      CHECK(db.from<Author>().having(orm::count() > 1).count() == 1);
+      CHECK(db.from<Author>().having(orm::count() > 2).count() == 0);
+
+      auto q = db.from<Author>();
+      const auto rename = [&](const std::string& from, const std::string& to) { db.run("ALTER TABLE " + orm::quote_ident(db.dialect(), "Author") + " RENAME COLUMN " + from + " TO " + to); };
+      rename("name", "renamed");
+      CHECK_THROWS_AS(q.first(), orm::Error);
+      rename("renamed", "name");
+      CHECK(q.all().size() == 2);
+      CHECK_FALSE(q.limit(0).first().has_value());
+    }
+  }
+}
