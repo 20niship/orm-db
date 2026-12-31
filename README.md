@@ -153,7 +153,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 1. `generate`: struct のスキーマと直前の snapshot を比較する。DB 接続は不要。
 2. `migrations/NNNN_name/` に `up.sql`、`down.sql`、`schema.snapshot` を書く。`down.sql` は逆向きの差分で、rename は逆向きの RENAME になる。
 3. `apply`: lock を取り、未適用分を順に実行して履歴テーブルに記録する。適用済みより前の名前の migration が残っている場合は、何も実行しない。
-4. `rollback`: 最後に適用した migration の `down.sql` を実行して、履歴から消す。
+4. `rollback`: 最後に適用した migration の `down.sql` を実行して、履歴から消す。`up.sql` と `down.sql` は `--> statement-breakpoint` の行より後ろの文だけを実行するので、その前に SQL があると拒否する。
 5. `pull` と `baseline` (P5): 既存 DB から struct を生成し、最初の migration を実行せずに適用済みにする。
 
 - SQLite は列の型や FK を ALTER できないため、テーブルを作り直してデータを移す。
@@ -166,7 +166,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 #### rollback の注意
 
 - 戻るのはスキーマだけで、削除したデータは戻らない。削除した列やテーブルは空で作り直される。
-- データが消えうる、または既存の行で失敗しうる `down.sql` は、`--allow-data-loss` がないと実行しない。判定は `down.sql` の先頭のコメントを使うので、手で文を足した場合は自分で確認する。
+- データが消えうる `down.sql` (列やテーブルの削除、型、主キー、NOT NULL、CHECK の変更) は、`--allow-data-loss` がないと実行しない。unique index や FK を付け直すだけの `down.sql` は、既存の行で失敗しうるがフラグを要求しない。判定は `down.sql` の先頭のコメントを使うので、手で文を足した場合は自分で確認する。
 - 次の変更は戻せない。`down.sql` に理由が書かれ、`rollback` は何も変えずに止まる: DEFAULT のない NOT NULL 列の削除、rename 前の名前を別の列やテーブルに使う変更、SQLite の Decimal の型の変更を含むもの。
 - 0.1.0 の phase 3 までに作った migration には `down.sql` がないので、戻せない。
 - MySQL は主キーの変更などで途中まで適用して失敗すると、外した FK が戻らないまま残る。手で直すまで参照整合性は保たれないので、本番の前に同じデータの複製で試す。
@@ -370,7 +370,7 @@ int main(int argc, char** argv) {
 | `drift` | P5 | 実 DB と snapshot の違いを表示する |
 | `seed` | P5 | 初期データを投入する |
 
-列の rename は `[[=orm::renamed_from("name")]]` を付けると RENAME COLUMN になる。C++ の名前にできない列は `[[=orm::column("user-id")]]` で対応する。
+列の rename は `[[=orm::renamed_from("name")]]` を付けると RENAME COLUMN になる。rename 先の名前がすでにある場合 (列 `a` を削除して `b` を `a` にするなど) は生成しないので、先の migration で削除する。C++ の名前にできない列は `[[=orm::column("user-id")]]` で対応する。
 
 複合 index は struct に `orm::composite_index("a,b")` または `orm::composite_unique("a,b")` を付ける。何個でも付けられる。指定するのは DB の列名で、空白は入れない。存在しない列名はコンパイルエラーになる。
 
@@ -398,7 +398,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 21 件、うち doctest 91 ケース)。phase 3 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。phase 4 は CI (本物の MySQL 8.4 と Linux) では未確認である。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 21 件、うち doctest 94 ケース)。phase 4 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -521,7 +521,7 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装済みで、phase 0〜3 は CI で確認した。phase 5 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装済みで、phase 0〜4 は CI で確認した。phase 5 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |

@@ -128,8 +128,16 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       if(kept) out.push_back("ALTER TABLE " + g.q(ck.first) + " DROP CONSTRAINT " + g.q(name));
     }
 
+  // 新旧の名前がどちらも DB にあるのに旧名を残さない rename を無視すると、旧名の側のデータが削除される。
+  const auto conflict = [](const std::string& name, const std::string& from) {
+    return Error("rename target already exists: " + name + " (renamed_from " + from + "). Drop it in an earlier migration, or remove a stale renamed_from");
+  };
   for(auto& t : now) {
-    if(t.renamed_from.empty() || find(old, t.name)) continue;
+    if(t.renamed_from.empty()) continue;
+    if(find(old, t.name)) {
+      if(find(old, t.renamed_from) && !find(now, t.renamed_from)) throw conflict(t.name, t.renamed_from);
+      continue;
+    }
     for(auto& o : old) {
       if(o.name != t.renamed_from) continue;
       out.push_back("ALTER TABLE " + g.q(o.name) + " RENAME TO " + g.q(t.name));
@@ -149,7 +157,11 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
     for(auto& o : old) {
       if(o.name != t.name) continue;
       for(auto& c : t.columns) {
-        if(c.renamed_from.empty() || o.find(c.name)) continue;
+        if(c.renamed_from.empty()) continue;
+        if(o.find(c.name)) {
+          if(o.find(c.renamed_from) && !t.find(c.renamed_from)) throw conflict(t.name + "." + c.name, c.renamed_from);
+          continue;
+        }
         for(auto& oc : o.columns) {
           if(oc.name != c.renamed_from) continue;
           out.push_back("ALTER TABLE " + g.q(t.name) + " RENAME COLUMN " + g.q(oc.name) + " TO " + g.q(c.name));
@@ -395,7 +407,8 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
     for(auto& c : t.columns) {
       const Column* oc = o.find(c.name);
       if(!oc) continue;
-      const bool rowid = c.pk && !c.auto_inc && oc->nullable && primary_key(t).size() == 1;
+      // 文字列の主キーでは、この置き換えが NULL を実際の値にしてしまう。
+      const bool rowid = c.pk && !c.auto_inc && oc->nullable && primary_key(t).size() == 1 && g.type(c) == "INTEGER";
       source += (source.empty() ? "" : ", ") + (rowid ? "coalesce(" + g.q(c.name) + ", 'NULL in primary key')" : g.q(c.name));
     }
     out.push_back("INSERT INTO " + g.q(tmp) + " (" + cols + ") SELECT " + source + " FROM " + g.q(name));

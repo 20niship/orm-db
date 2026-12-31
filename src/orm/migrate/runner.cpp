@@ -48,6 +48,14 @@ std::string read_script(const std::filesystem::path& p, Dialect d) {
   std::string sql = read(p);
   std::erase(sql, '\r'); // 改行が CRLF に変換された checkout でも同じに扱う (checksum も CR を含まない)。
   if(!sql.starts_with(header(d) + "\n")) throw Error(p.parent_path().filename().string() + " was generated for another database");
+  // 最初の区切りより前は実行しない。そこに文があると、何もせずに履歴だけが進む。
+  std::string_view head = std::string_view(sql).substr(0, sql.find(breakpoint));
+  while(!head.empty()) {
+    const auto line = head.substr(0, head.find('\n'));
+    head.remove_prefix(std::min(line.size() + 1, head.size()));
+    const auto text = line.substr(std::min(line.find_first_not_of(" \t"), line.size()));
+    if(!text.empty() && !text.starts_with("--")) throw Error(p.parent_path().filename().string() + "/" + p.filename().string() + ": write SQL after a --> statement-breakpoint line");
+  }
   return sql;
 }
 // 区切りより後ろの文を順に実行する。

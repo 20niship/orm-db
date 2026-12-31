@@ -356,3 +356,30 @@ TEST_CASE("参照元のテーブルを削除し、参照先を rename できる"
     }
   }
 }
+
+namespace {
+namespace unkeyed_text {
+struct Code {
+  std::optional<std::string> code;
+};
+} // namespace unkeyed_text
+namespace keyed_text {
+struct Code {
+  [[= orm::primary_key]] std::string code;
+};
+} // namespace keyed_text
+} // namespace
+
+TEST_CASE("T-18: 文字列の主キーへの変更は、NULL の行を別の値に置き換えずに失敗する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::Migrations m(db, "rekey_text_null", {"Code"});
+      m.step("a", orm::schema_of<unkeyed_text::Code>());
+      db.insert(unkeyed_text::Code{std::nullopt});
+      REQUIRE(orm::migrate::generate(m.dir, "b", orm::schema_of<keyed_text::Code>(), db.dialect(), true).has_value());
+      CHECK_THROWS_AS(orm::migrate::apply(db, m.dir), orm::Error);
+      CHECK(test::scalar(db, "SELECT COUNT(*) FROM " + orm::quote_ident(db.dialect(), "Code") + " WHERE code IS NULL") == 1);
+    }
+  }
+}

@@ -179,6 +179,67 @@ TEST_CASE("rollback は書き換えた up.sql、ない down.sql、transaction �
   }
 }
 
+namespace {
+namespace two_columns {
+struct Note {
+  [[= orm::primary_key]] std::int64_t id;
+  std::string a;
+  std::string b;
+};
+} // namespace two_columns
+namespace replaced_column {
+struct Note {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::renamed_from("b")]] std::string a;
+};
+} // namespace replaced_column
+namespace two_tables {
+struct Note {
+  [[= orm::primary_key]] std::int64_t id;
+};
+struct Memo {
+  [[= orm::primary_key]] std::int64_t id;
+};
+} // namespace two_tables
+namespace replaced_table {
+struct[[ = orm::table("Memo"), = orm::renamed_from("Note") ]] Memo {
+  [[= orm::primary_key]] std::int64_t id;
+};
+} // namespace replaced_table
+} // namespace
+
+// rename を黙って無視すると、rename 元の列やテーブルのデータが削除される。
+TEST_CASE("rename 先の名前がすでにある rename は、生成しない") {
+  for(auto d : {orm::Dialect::sqlite, orm::Dialect::postgres, orm::Dialect::mysql}) {
+    const auto dir = test::temp("rename_conflict");
+    orm::migrate::generate(dir, "a", orm::schema_of<two_columns::Note, two_tables::Memo>(), d);
+    CHECK_THROWS_WITH_AS(orm::migrate::generate(dir, "b", orm::schema_of<replaced_column::Note, two_tables::Memo>(), d, true), doctest::Contains("rename target already exists: Note.a"), orm::Error);
+    std::filesystem::remove_all(dir);
+    orm::migrate::generate(dir, "a", orm::schema_of<two_tables::Note, two_tables::Memo>(), d);
+    CHECK_THROWS_WITH_AS(orm::migrate::generate(dir, "b", orm::schema_of<replaced_table::Memo>(), d, true), doctest::Contains("rename target already exists: Memo"), orm::Error);
+    std::filesystem::remove_all(dir);
+  }
+}
+
+// 区切りの行がない文は実行されないので、履歴だけが進まないように拒否する。
+TEST_CASE("区切りの前に SQL を書いた down.sql と up.sql は拒否する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::Migrations m(db, "no_breakpoint", {"Note"});
+      m.step("a", orm::schema_of<keep::Note>());
+      const auto before = test::catalog(db, {"Note"});
+      const auto down = m.dir / "0001_a" / "down.sql";
+      std::string head;
+      std::getline(std::ifstream(down) >> std::ws, head);
+      std::ofstream(down) << head << "\nDROP TABLE " << q(db, "Note") << ";\n";
+      CHECK_THROWS_WITH_AS(orm::migrate::rollback(db, m.dir, true), doctest::Contains("statement-breakpoint"), orm::Error);
+      CHECK(test::catalog(db, {"Note"}) == before);
+      CHECK(orm::migrate::apply(db, m.dir).empty());
+    }
+  }
+}
+
 TEST_CASE("適用済みより前の名前の migration は適用しない") {
   for(const auto& backend : test::backends()) {
     SUBCASE(backend.name) {
