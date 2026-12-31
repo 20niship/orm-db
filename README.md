@@ -4,7 +4,7 @@ C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (202
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ、relation の読み込み、transaction、接続プール、生SQL、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique まで。残りは phase 2〜6 で実装する。
+GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique まで。残りは phase 3〜6 で実装する。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -21,19 +21,19 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 ### 機能ごとの対応
 
-○ は対応、△ は一部、× は未対応、— は未調査。他ツールの欄は一般的な知識を含む概略である。本ライブラリの欄の「済」は現行コードで動くもの、「P2」などは実装予定の phase を示す。予定の API は設計段階で、実装時に変わりうる。
+○ は対応、△ は一部、× は未対応、— は未調査。他ツールの欄は一般的な知識を含む概略である。本ライブラリの欄の「済」は現行コードで動くもの、「P3」などは実装予定の phase を示す。予定の API は設計段階で、実装時に変わりうる。
 
 | 機能 | Prisma | SeaORM | SQLAlchemy | 本ライブラリ | 使い方 (API) | 内部実装 |
 | --- | --- | --- | --- | --- | --- | --- |
 | SQLite / PostgreSQL / MySQL | ○ (8 は PostgreSQL が先行) | ○ | ○ | 済 | `orm::sqlite(path)`、`orm::postgres(conninfo)`、`orm::mysql(cfg)` | `Driver` を実装した 3 class。CMake フラグで選ぶ |
 | 型付き CRUD・filter・並び替え・paging | ○ | ○ | ○ | 済 | `db.from<User>().where(col<^^User::id> > 0).limit(10).all()` | reflection で列を列挙し、`Frag` に SQL 断片と bind 値を積む |
-| バッチ insert | ○ | ○ | ○ | P2 (現行は 1 行ずつ) | `db.insert_many(rows)` | 複数行 `VALUES`。bind 上限で分割し 1 transaction |
-| upsert | ○ | ○ | ○ | P2 | `db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>())` | `ON CONFLICT` / `ON DUPLICATE KEY UPDATE` |
-| join・集計・group by | ○ | ○ | ○ | P2 (count は済) | `.left_join<^^Post::author_id>().group_by(...).select<Row>(...)` | `Expr` が参照テーブルの型を持ち、未 join はコンパイルエラー |
+| バッチ insert | ○ | ○ | ○ | 済 | `db.insert_many(rows)` | 複数行 `VALUES`。bind 上限で分割し 1 transaction |
+| upsert | ○ | ○ | ○ | 済 | `db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>())` | `ON CONFLICT` / `ON DUPLICATE KEY UPDATE` |
+| join・集計・group by | ○ | ○ | ○ | 済 | `.left_join<^^Post::author_id>().group_by(...).select<Row>(...)` | `Expr` が参照テーブルの型を持ち、未 join はコンパイルエラー |
 | relation の eager load | ○ | ○ | ○ | 済 | `db.parents<^^Post::author_id>(posts)`、`db.children<^^Post::author_id>(users)` | キーを集めて `IN` で 500 件ずつ読む |
 | 多対多・nested write | ○ | ○ | ○ | P3 | `db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users)`、`db.create_with<^^Post::author_id>(user, posts)` | 中間テーブルを join。親の採番 id を子の FK に入れる |
-| transaction と入れ子 | ○ | ○ | ○ | 済 (isolation は P2) | `db.transaction([&] { ... })` | 深さを数え、入れ子は `SAVEPOINT` |
-| 接続プール | ○ | ○ | ○ | 済 (取得 timeout は P2) | `auto db = pool.acquire();` | mutex と condition\_variable。壊れた接続は捨てる |
+| transaction と入れ子 | ○ | ○ | ○ | 済 | `db.transaction([&] { ... })` | 深さを数え、入れ子は `SAVEPOINT`。isolation と retry を指定できる |
+| 接続プール | ○ | ○ | ○ | 済 | `auto db = pool.acquire();` | mutex と condition\_variable。壊れた接続は捨てる。取得 timeout あり |
 | async | ○ | ○ | ○ | P6 | `co_await adb.run([](orm::Db& db) { ... })` | worker thread と `Pool` の上の coroutine |
 | 生SQL | ○ | ○ | ○ | 済 | `db.query("SELECT ... WHERE id = ?", id)` | `consteval` の `Sql` 型。実行時文字列は `unsafe_sql` |
 | migration の生成と適用 | ○ | ○ | ○ (Alembic) | 済 | `app generate <name>`、`app apply` | 直前の snapshot との差分から SQL を生成 |
@@ -43,7 +43,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | seed | ○ | △ | × | P5 | `app seed` | 利用者の関数を transaction 内で呼ぶ |
 | 日時・Decimal・UUID・JSON・enum 型 | ○ | ○ | ○ | 済 | struct のメンバの型にする | `Codec<T>` が `Value` と相互変換 |
 | 複合 index / unique | ○ | ○ | ○ | 済 | `struct [[=orm::composite_unique("a,b")]] T` | `Table` に index 定義の一覧を持つ |
-| クエリログ・エラー分類 | ○ | ○ | ○ | P2 (SQL 文の hook は済) | `db.on_query = ...`、`catch (const orm::UniqueViolation&)` | `Db::run` で計測し、各 DB のエラーコードを変換 |
+| クエリログ・エラー分類 | ○ | ○ | ○ | 済 | `db.on_query = ...`、`catch (const orm::UniqueViolation&)` | `Db` で計測し、driver が各 DB のエラーコードを変換 |
 | GUI (Studio) | ○ | △ | × | 対象外 | — | — |
 
 ## 各 OSS の詳細と取り入れた点
@@ -88,7 +88,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | migration でのデータ消失 | Prisma 8 は削除か rename かを確認 | 破壊的変更は許可制 (済。rollback は P4) | `--allow-destructive`、`rollback --allow-data-loss` | 差分計算が破壊的な変更を別の一覧にする |
 | migration の同時実行・改変 | 一般に履歴テーブル・checksum・lock で防ぐ | 同じ方式 (済) | `app apply` | SQLite は `BEGIN IMMEDIATE`、他は advisory lock |
 | 既存 DB 由来の名前によるコード注入 | — | 生成コードに不正な名前を書かない (P5) | `app pull` の警告を確認する | C++ の識別子として検査し、文字列は escape する |
-| エラーやログからの漏洩 | 利用者側の設定に依存 | bind 値を渡さない (済は SQL の hook、P2 で `QueryEvent`) | `db.on_query` | PostgreSQL は行の値を含む DETAIL を返さない |
+| エラーやログからの漏洩 | 利用者側の設定に依存 | `QueryEvent` に bind 値を含めない (済) | `db.on_query` | PostgreSQL は行の値を含む DETAIL を返さない |
 
 ### 利用側で必要な対策
 
@@ -131,14 +131,19 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - `enum class` の列挙子の名前を変えると、古い名前の削除と新しい名前の追加になる。使っている行があると `apply` が失敗するので、先にデータを移す。
 - MySQL は index の長さに上限 (3072 byte) があるので、複合 index の文字列の列には `max_length` を付ける。
 
-### クエリと relation (P2, P3)
+### クエリと relation (済。多対多と nested write は P3)
 
-- **join**: `Expr<T...>` が参照するテーブルの型を持つ。`where` は join 済みの型だけを受ける。列名は `"table"."column"` で出力する。
-- **集計**: `count` / `sum` / `avg` / `min` / `max` は `Agg<V>` を返す。`select<Row>` は `Row` の全メンバに式が割り当たることと型の一致をコンパイル時に検査する。
+- **join**: `inner_join<Fk>()` と `left_join<Fk>()` は `references()` を持つメンバを指定する。参照元と参照先の片方がクエリにあれば、もう片方を足す。同じテーブルは 2 回 join できない。`Expr<T...>` が参照するテーブルの型を持ち、`where` / `having` / `order_by` / `select` は join 済みの型だけを受ける。列名は `"table"."column"` で出力する。
+- **join した結果**: `all()` は `from<T>()` の `T` を返す。1 対多の join では同じ行が繰り返されるので、必要なら `distinct()` を付ける。join 先の列も読むときは `select<Row>` を使う。
+- **集計**: `count` は `int64`、`sum` / `avg` / `min` / `max` は `std::optional` を返す (対象の行がなければ NULL)。整数の `sum` は `int64`、`Decimal<P,S>` は `Decimal<18,S>`、`avg` は整数と浮動小数の列だけで `double`。`min` / `max` は数値、`Decimal`、文字列、日時の列に使える。文字列の大小は DB の照合順序に従う。
+- **射影**: `select<Row>` は `Row` の全メンバに式が 1 つずつ割り当たることと型の一致をコンパイル時に検査する。`left_join` で NULL になりうる列は `std::optional` で受ける (そうしないと実行時に例外)。
+- **group by**: 選ぶ列は `group_by` に含める。PostgreSQL は含まれない列をエラーにするが、SQLite と MySQL は任意の行の値を返す。
 - **upsert**: MySQL は衝突対象の列を指定できず、どの unique key でも発火する。MariaDB と MySQL で構文が違うので接続時に判別する。
-- **エラー分類**: SQLite は拡張結果コード、PostgreSQL は SQLSTATE、MySQL は errno を例外型に変換する。
-- **多対多と nested write**: どちらも 1 transaction で行う。中間テーブルは 2 つの FK を複合主キーにした struct である。
-- **timeout と lock**: PostgreSQL は `statement_timeout`、MySQL / MariaDB は各サーバー変数、SQLite は progress handler を使う。MySQL の timeout は SELECT だけに効く。SQLite の `for_update()` は何もしない。
+- **insert_many**: 自動採番や DEFAULT で省く列が変わる行と、文字列と Blob が合計 4 MiB を超える分は、別の文に分ける。
+- **エラー分類**: SQLite は拡張結果コード、PostgreSQL は SQLSTATE、MySQL は errno を例外型に変換する。lock 待ちの超過と SQLite の busy も `SerializationFailure` になる。
+- **多対多と nested write** (P3): どちらも 1 transaction で行う。中間テーブルは 2 つの FK を複合主キーにした struct である。
+- **timeout**: PostgreSQL は `statement_timeout`、MariaDB は `max_statement_time`、MySQL は `max_execution_time` (SELECT だけに効く)、SQLite は progress handler を使う。SQLite の lock 待ち (5 秒) は中断できない。超えた文は `orm::Error` になる。
+- **for_update**: SQLite では何もしない。PostgreSQL は `left_join`、`distinct`、`group_by`、集計との併用をエラーにする。
 
 ### migration (済と P4, P5)
 
@@ -172,7 +177,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 ## 使い方
 
-struct を定義し、`generate` と `apply` でテーブルを作ってから、型付き API で操作する。「P2」などのコメントが付いた行は未実装の設計である。
+struct を定義し、`generate` と `apply` でテーブルを作ってから、型付き API で操作する。「P3」などのコメントが付いた行は未実装の設計である。
 
 ### スキーマ定義
 
@@ -223,7 +228,7 @@ orm::mysql({.host = "db.example.com", .user = "app", .password = pw,
 
 orm::Pool pool([] { return orm::sqlite("app.db"); }, 8);
 auto conn = pool.acquire();              // 破棄すると返却
-auto conn2 = pool.acquire(seconds(3));   // P2: 取得 timeout
+auto conn2 = pool.acquire(seconds(3));   // 3 秒で空かなければ例外
 ```
 
 ### CRUD
@@ -242,12 +247,12 @@ db.from<User>().where(col<^^User::id> == u.id).update(col<^^User::name>.set("bob
 db.save(u);
 db.from<Post>().where(col<^^Post::author_id> == u.id).remove();  // where がないと例外
 
-db.insert_many(rows);                                             // 済 (P2 で複数行 VALUES)
-db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>());  // P2
-db.upsert(u, orm::on_conflict<^^User::email>().do_nothing());            // P2
+db.insert_many(rows);                                             // 複数行 VALUES。全体が 1 transaction
+db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>());
+db.upsert(u, orm::on_conflict<^^User::email>().do_nothing());
 ```
 
-### join と集計 (P2)
+### join と集計
 
 ```cpp
 struct Ranking { std::int64_t user_id; std::int64_t posts; };
@@ -261,6 +266,7 @@ auto ranking = db.from<User>()
                      orm::count(col<^^Post::id>).as<^^Ranking::posts>());
 
 auto names = db.from<User>().distinct().select_column(col<^^User::name>);
+auto authors = db.from<User>().inner_join<^^Post::author_id>().where(col<^^Post::title> == "x").distinct().all();  // vector<User>
 ```
 
 ### relation
@@ -286,17 +292,21 @@ db.transaction([&] {
   db.transaction([&] { db.insert(u2); });  // 入れ子は SAVEPOINT
 });
 
-db.transaction({.isolation = orm::Isolation::serializable, .retries = 3},   // P2
+db.transaction({.isolation = orm::Isolation::serializable, .retries = 3},
                [&] { db.from<User>().where(col<^^User::id> == 1).for_update().first(); });
-db.set_statement_timeout(seconds(5));                                        // P2
+db.set_statement_timeout(seconds(5));  // 0 で解除。transaction の外で呼ぶ
 
 try { db.insert(dup); }
-catch (const orm::UniqueViolation&) { /* P2 */ }
+catch (const orm::UniqueViolation&) { /* 他に ForeignKeyViolation, SerializationFailure, ConnectionError */ }
 
-db.on_query = [](const orm::QueryEvent& e) { log(e.sql, e.elapsed, e.rows); };  // P2
+db.on_query = [](const orm::QueryEvent& e) { log(e.sql, e.elapsed, e.rows, e.failed); };
 ```
 
-`retries` を使う関数は複数回実行されるので、DB の外に副作用を持たせない。
+`retries` を使う関数は複数回実行されるので、DB の外に副作用を持たせない。`isolation` と `retries` は一番外側の transaction でだけ指定できる。SQLite は常に serializable である。
+
+`on_query` は失敗した文でも呼ばれ、hook が投げた例外は捨てる。`e.sql` は hook の中でだけ有効で、bind 値は含まない (`unsafe_sql` に埋め込んだ値は含まれる)。`Pool` に返した接続は `on_query` と statement timeout が解除される。
+
+DB が transaction を丸ごと rollback した後 (MySQL の deadlock など) は、以降の文が例外になる。PostgreSQL は transaction 内で失敗した文があると `COMMIT` できないので、失敗を捕まえて続ける場合は入れ子の `transaction` で囲む。
 
 ### 生SQL
 
@@ -363,7 +373,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 6 件、うち doctest 26 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 の変更は CI で未確認である。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 11 件、うち doctest 37 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 と 2 の変更は CI で未確認である。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -376,6 +386,10 @@ cmake --build build && ctest --test-dir build
 | `Decimal` の 18 桁の比較と合計 | 3 DB で一致 |
 | migration: enum の列挙子の追加と削除、文字列から enum / UUID への型変更、列名指定、複合 index の追加・rename・削除 | 3 DB で成功 |
 | 別テーブルの列、型違いの値、実行時文字列の生SQL、複合 index の未知の列名 | コンパイルエラーになる (CTest) |
+| エラー分類、`on_query`、bind 上限を超える `insert_many`、upsert、join、集計 | 3 DB で成功 |
+| retry、statement timeout、プール取得の timeout | 3 DB で成功 |
+| 2 接続の deadlock と再試行 | PostgreSQL と MariaDB で成功 |
+| 未 join の列、`select` の割り当て漏れと型違い、無関係な FK の join | コンパイルエラーになる (CTest) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
@@ -387,7 +401,7 @@ cmake --build build && ctest --test-dir build
 
 ### 本番投入の前に
 
-- phase 1 の型と migration は、本物の MySQL サーバーと Linux では未確認である。
+- phase 1 と 2 の変更は、本物の MySQL サーバーと Linux では未確認である。特に MySQL 向けの upsert 構文 (行の別名) と `max_execution_time` は MariaDB では通らない経路である。
 - `migrate::apply()` は transaction 内では例外になる。
 - 整数や浮動小数の列との比較は C++ の暗黙変換を受け付ける (`col<^^User::id> == 1.5` は切り捨てられる)。
 - 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
@@ -406,13 +420,13 @@ cmake --build build && ctest --test-dir build
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0 と 1 は実装済みで、phase 1 は CI での確認が残っている。phase 2 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜2 は実装済みで、phase 1 と 2 は CI での確認が残っている。phase 3 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る |
 | 1 (済) | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
-| 2 | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
+| 2 (済) | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
 | 3 | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルの join | 2 | 失敗時に親子がまとめて rollback される |
 | 4 | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
 | 5 | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
@@ -451,13 +465,13 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 2-1 | エラー分類 | `error.hpp`、各 driver | 一意制約と FK 違反が各型で届く |
-| 2-2 | `on_query` | `Db::run` | bind 値が event に含まれない |
-| 2-3 | 複数行 insert | `insert_many` | bind 上限を超える件数が 1 transaction で入る |
-| 2-4 | upsert | `Conflict<T>` | 更新と do nothing の両方 |
-| 2-5 | 複数テーブルの `Expr` と join | `expr.hpp`、`query.hpp` | 未 join の列はコンパイルエラー |
-| 2-6 | 射影、集計、group by、having、distinct | `SelectQuery`、`Agg` | 空の group の合計は `optional` |
-| 2-7 | isolation、retry、timeout、`for_update`、取得 timeout | `TxOptions`、`Pool` | 直列化失敗が再試行される |
+| 2-1 (済) | エラー分類 | `error.hpp`、各 driver | 一意制約と FK 違反が各型で届く |
+| 2-2 (済) | `on_query` | `Db::run` | bind 値が event に含まれない |
+| 2-3 (済) | 複数行 insert | `insert_many` | bind 上限を超える件数が 1 transaction で入る |
+| 2-4 (済) | upsert | `Conflict<T>` | 更新と do nothing の両方 |
+| 2-5 (済) | 複数テーブルの `Expr` と join | `expr.hpp`、`query.hpp` | 未 join の列はコンパイルエラー |
+| 2-6 (済) | 射影、集計、group by、having、distinct | `Query`、`Agg` | 空の group の合計は `optional` |
+| 2-7 (済) | isolation、retry、timeout、`for_update`、取得 timeout | `TxOptions`、`Pool` | 直列化失敗が再試行される |
 
 #### phase 3: relation
 
@@ -520,12 +534,12 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | namespace | クラス / 型 | 役割 | 状態 | 使い方 | 内部実装 |
 | --- | --- | --- | --- | --- | --- |
 | `orm` | `Error` | 例外の基底 | 済 | `catch (const orm::Error&)` | `std::runtime_error` を継承 |
-| `orm` | `UniqueViolation`, `ForeignKeyViolation`, `SerializationFailure`, `ConnectionError` | エラー分類 | P2 | 個別に `catch` | driver がエラーコードから選ぶ |
+| `orm` | `UniqueViolation`, `ForeignKeyViolation`, `SerializationFailure`, `ConnectionError` | エラー分類 | 済 | 個別に `catch` | driver がエラーコードから選ぶ |
 | `orm` | `Value`, `Blob`, `Scaled`, `Rows` | driver との受け渡し | 済 | `db.query(...)` の戻り値 | `std::variant` の 6 種類。`Scaled` は `Decimal` 用 |
 | `orm` | `Dialect`, `OnDelete`, `Type` | 列挙 | 済 | `orm::OnDelete::cascade` | DDL 生成の分岐に使う |
 | `orm` | `Sql`, `UnsafeSql` | 生SQL の入口 | 済 | 文字列リテラル、`unsafe_sql(s)` | `consteval` constructor |
-| `orm` | `Driver` | DB 境界の interface | 済 (P2 で拡張) | 独自 DB は継承する | `exec`、`dialect`、`ok` |
-| `orm` | `SqliteDriver`, `PostgresDriver`, `MysqlDriver` | 各 DB の実装 | 済 (P2 で拡張) | `orm::sqlite(path)` など | 各 C API の prepared statement |
+| `orm` | `Driver` | DB 境界の interface | 済 | 独自 DB は継承する | `exec`、`dialect` が必須。`ok`、bind 上限、timeout などは任意 |
+| `orm` | `SqliteDriver`, `PostgresDriver`, `MysqlDriver` | 各 DB の実装 | 済 | `orm::sqlite(path)` など | 各 C API の prepared statement |
 | `orm` | `MysqlConfig` | MySQL の接続設定 | 済 | 指示付き初期化子 | `ssl_ca` があれば証明書を検証 |
 | `orm` | `Attr` | annotation | 済 | `[[=orm::unique]]` | 1 つの型にまとめ、種類で区別 |
 | `orm` | `Column`, `Table`, `Schema` | 実行時のスキーマ表現 | 済 | `orm::schema_of<User>()` | reflection の結果を保持 |
@@ -534,12 +548,12 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | `orm` | `Codec<T>` | C++ 型と `Value` の変換 | 済 | 独自型は特殊化する | `type`、`encode`、`decode` |
 | `orm` | `Decimal<P,S>`, `Uuid`, `Json` | 標準にない型 | 済 | struct のメンバにする | int64、16 byte 配列、文字列 |
 | `orm` | `Ident`, `Frag` | 方言非依存の SQL 断片 | 済 | 直接は使わない | 実行直前に quote して `?` を並べる |
-| `orm` | `Expr<T...>`, `Col<M>`, `Order<T>`, `Assign<T>` | 型付き条件式 | 済 (P2 で複数テーブル化) | `col<^^User::id> > 0` | 演算子の多重定義で `Frag` を作る |
-| `orm` | `Query<T>` | 単一テーブルのクエリ | 済 (P2 で追加) | `db.from<User>()` | 条件を貯めて終端操作で実行 |
-| `orm` | `SelectQuery<T...>`, `Agg<V>` | join、射影、集計 | P2 | `.select<Row>(...)` | `Row` との対応をコンパイル時に検査 |
-| `orm` | `Conflict<T>` | upsert の指定 | P2 | `on_conflict<^^User::email>()` | 方言ごとの構文を作る |
-| `orm` | `QueryEvent`, `TxOptions`, `Isolation` | ログと transaction 設定 | P2 | `db.on_query`、`db.transaction(opts, fn)` | `Db::run` で時間を測る |
-| `orm` | `Db` | CRUD、relation、transaction | 済 (P2, P3 で追加) | `orm::Db db(orm::sqlite(path));` | `Driver` を 1 つ所有 |
+| `orm` | `Expr<T...>`, `Col<M>`, `Order<T>`, `Assign<T>` | 型付き条件式 | 済 | `col<^^User::id> > 0` | 演算子の多重定義で `Frag` を作る |
+| `orm` | `Query<T, J...>` | クエリ、join、射影 | 済 | `db.from<User>()` | 条件を貯めて終端操作で実行。`J...` は join したテーブル |
+| `orm` | `Agg<R, T...>`, `As<...>` | 集計式と射影の 1 項目 | 済 | `orm::count(col).as<^^Row::n>()` | `Row` との対応をコンパイル時に検査 |
+| `orm` | `Conflict<T>`, `OnConflict<T>` | upsert の指定 | 済 | `on_conflict<^^User::email>()` | 方言ごとの構文を作る |
+| `orm` | `QueryEvent`, `TxOptions`, `Isolation` | ログと transaction 設定 | 済 | `db.on_query`、`db.transaction(opts, fn)` | `Db` で時間を測る |
+| `orm` | `Db` | CRUD、relation、transaction | 済 (P3 で追加) | `orm::Db db(orm::sqlite(path));` | `Driver` を 1 つ所有 |
 | `orm` | `Pool` (`Return`, `Handle`) | 接続プール | 済 | `pool.acquire()` | `unique_ptr` の deleter で返却 |
 | `orm` | `Executor`, `AsyncDb`, `Task<R>` | async | P6 | `co_await adb.run(fn)` | job queue と coroutine の再開 |
 | `orm::migrate` | `Plan` | 生成 SQL と破壊的変更の一覧 | 済 (P4 で追加) | `diff(old, now, dialect)` | up と down の両方向に使う |
@@ -572,21 +586,20 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   └── ormConfig.cmake.in       # install / export: 新規 (7)
 ├── src/
 │   ├── orm/                     # 特定の DB に依存しない本体
-│   │   ├── core.hpp             # 値、Driver、生SQL: 済 (0, 2)
+│   │   ├── core.hpp             # 値、Driver、生SQL: 済
 │   │   ├── core.cpp             # core.hpp から分離: 済 (0)
-│   │   ├── error.hpp            # エラー分類: 新規 (2)
-│   │   ├── error.cpp            # 新規 (2)
+│   │   ├── error.hpp            # エラー分類: 済
 │   │   ├── schema.hpp           # annotation と reflection: 済
 │   │   ├── codec.hpp            # 型変換、chrono、enum: 済
 │   │   ├── codec.cpp            # 日時の文字列変換: 済
 │   │   ├── types.hpp            # Decimal, Uuid, Json: 済
 │   │   ├── types.cpp            # 済
-│   │   ├── expr.hpp             # 条件式と SQL 断片: db.hpp から分割 (2)
-│   │   ├── query.hpp            # Query, SelectQuery, 集計: db.hpp から分割 (2)
-│   │   ├── db.hpp               # Db と上記の include: 済 (2, 3)
-│   │   ├── db.cpp               # db.hpp から分離: 済 (0, 2)
-│   │   ├── pool.hpp             # Pool: 済 (2)
-│   │   ├── pool.cpp             # db.hpp から分割: 済 (2)
+│   │   ├── expr.hpp             # 条件式、集計、SQL 断片: 済
+│   │   ├── query.hpp            # Query (join、射影): 済
+│   │   ├── db.hpp               # Db と上記の include: 済 (3)
+│   │   ├── db.cpp               # db.hpp から分離: 済
+│   │   ├── pool.hpp             # Pool: 済
+│   │   ├── pool.cpp             # db.hpp から分割: 済
 │   │   ├── async.hpp            # AsyncDb: 新規 (6)
 │   │   ├── async.cpp            # 新規 (6)
 │   │   ├── migrate.hpp          # 公開 API と include: 済 (4)
@@ -605,15 +618,15 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   │       └── codegen.cpp      # 新規 (5)
 │   └── drv/                     # 特定の DB に依存する実装はすべてここ
 │       ├── sqlite/
-│       │   ├── driver.hpp       # SQLite driver: 済 (2)
-│       │   ├── driver.cpp       # 済 (2)
+│       │   ├── driver.hpp       # SQLite driver: 済
+│       │   ├── driver.cpp       # 済
 │       │   ├── ddl.hpp          # SqliteDdl: 分割 (4)
 │       │   ├── ddl.cpp          # 分割 (4)
 │       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │       │   └── introspect.cpp   # 新規 (5)
 │       ├── postgres/
-│       │   ├── driver.hpp       # PostgreSQL driver: 済 (2)
-│       │   ├── driver.cpp       # 済 (2)
+│       │   ├── driver.hpp       # PostgreSQL driver: 済
+│       │   ├── driver.cpp       # 済
 │       │   ├── placeholders.hpp # ? を $n に変換: 済
 │       │   ├── placeholders.cpp # 済
 │       │   ├── ddl.hpp          # PostgresDdl: 分割 (4)
@@ -621,8 +634,8 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │       │   └── introspect.cpp   # 新規 (5)
 │       └── mysql/
-│           ├── driver.hpp       # MySQL / MariaDB driver: 済 (2)
-│           ├── driver.cpp       # 済 (2)
+│           ├── driver.hpp       # MySQL / MariaDB driver: 済
+│           ├── driver.cpp       # 済
 │           ├── ddl.hpp          # MysqlDdl: 分割 (4)
 │           ├── ddl.cpp          # 分割 (4)
 │           ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
@@ -638,7 +651,7 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   ├── tls/
 │   │   └── wrong_ca.pem         # 拒否テスト用の無関係な CA: 済 (0)
 │   ├── test_types.cpp           # 型、複合 index とその migration: 済
-│   ├── test_query.cpp           # 新規 (2)
+│   ├── test_query.cpp           # 済
 │   ├── test_relation.cpp        # 新規 (3)
 │   ├── test_introspect.cpp      # 新規 (5)
 │   ├── test_async.cpp           # 新規 (6)
