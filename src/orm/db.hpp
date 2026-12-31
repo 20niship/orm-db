@@ -118,23 +118,55 @@ public:
   // ---- CRUD ----
   template <class T> Query<T> from() { return Query<T>(*this); }
 
-  // 挿入して、DB が採番・補完した値を含む行を返す (MySQL は自動採番 id のみ補完)。
+  // 挿入して、DB が採番・補完した値を含む行を返す。MySQL は、DEFAULT に任せた列があれば主キーで読み直す
+  // (SELECT の権限が要る)。主キー自体を DEFAULT に任せた行は読み直せない。
   template <class T> T insert(T row) {
     std::vector<const char*> cols;
     std::vector<Value> values;
     insert_values(row, cols, values);
     Frag f = insert_frag(table_name<T>, cols, values);
-    if(dialect() == Dialect::mysql) {
-      Rows r = run(f);
+    if(dialect() != Dialect::mysql) {
+      f.add(" RETURNING ").add(detail::column_list<T>());
+      return detail::read_row<T>(run(f).rows.at(0));
+    }
+    bool defaulted = false, has_key = false, key_known = true;
+    template for(constexpr auto m : members<T>()) {
+      static constexpr auto c = detail::describe(m);
+      const bool omitted = !std::ranges::contains(cols, static_cast<const char*>(c.name));
+      if constexpr(c.pk) has_key = true;
+      if constexpr(!c.auto_inc) {
+        defaulted = defaulted || omitted;
+        if constexpr(c.pk) key_known = key_known && !omitted;
+      }
+    }
+    const auto execute = [&] {
+      const Rows r = run(f);
       template for(constexpr auto m : members<T>()) {
         static constexpr auto c = detail::describe(m);
         if constexpr(c.auto_inc)
           if(row.[:m:] == 0) row.[:m:] = static_cast<typename[:std::meta::type_of(m):]>(r.last_id);
       }
+    };
+    if(!defaulted || !has_key || !key_known) {
+      execute();
       return row;
     }
-    f.add(" RETURNING ").add(detail::column_list<T>());
-    return detail::read_row<T>(run(f).rows.at(0));
+    // 読み直すまで、他の接続が行を変えられないようにする。
+    transaction([&] {
+      execute();
+      Frag select;
+      select.add("SELECT ").add(detail::column_list<T>()).add(" FROM ").id(table_name<T>);
+      const char* separator = " WHERE ";
+      template for(constexpr auto m : members<T>()) {
+        static constexpr auto c = detail::describe(m);
+        if constexpr(c.pk) {
+          select.add(separator).id(c.name).add(" = ").val(to_value(row.[:m:]));
+          separator = " AND ";
+        }
+      }
+      row = detail::read_row<T>(run(select).rows.at(0));
+    });
+    return row;
   }
 
   // 複数行の VALUES でまとめて挿入する。全体が 1 transaction。
