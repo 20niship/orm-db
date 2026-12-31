@@ -4,7 +4,7 @@ C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (202
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique まで。残りは phase 3〜6 で実装する。
+GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write まで。残りは phase 4〜6 で実装する。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | upsert | ○ | ○ | ○ | 済 | `db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>())` | `ON CONFLICT` / `ON DUPLICATE KEY UPDATE` |
 | join・集計・group by | ○ | ○ | ○ | 済 | `.left_join<^^Post::author_id>().group_by(...).select<Row>(...)` | `Expr` が参照テーブルの型を持ち、未 join はコンパイルエラー |
 | relation の eager load | ○ | ○ | ○ | 済 | `db.parents<^^Post::author_id>(posts)`、`db.children<^^Post::author_id>(users)` | キーを集めて `IN` で 500 件ずつ読む |
-| 多対多・nested write | ○ | ○ | ○ | P3 | `db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users)`、`db.create_with<^^Post::author_id>(user, posts)` | 中間テーブルを join。親の採番 id を子の FK に入れる |
+| 多対多・nested write | ○ | ○ | ○ | 済 | `db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users)`、`db.create_with<^^Post::author_id>(user, posts)` | 中間テーブルと相手を `IN` で読む。親の採番 id を子の FK に入れる |
 | transaction と入れ子 | ○ | ○ | ○ | 済 | `db.transaction([&] { ... })` | 深さを数え、入れ子は `SAVEPOINT`。isolation と retry を指定できる |
 | 接続プール | ○ | ○ | ○ | 済 | `auto db = pool.acquire();` | mutex と condition\_variable。壊れた接続は捨てる。取得 timeout あり |
 | async | ○ | ○ | ○ | P6 | `co_await adb.run([](orm::Db& db) { ... })` | worker thread と `Pool` の上の coroutine |
@@ -131,7 +131,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - `enum class` の列挙子の名前を変えると、古い名前の削除と新しい名前の追加になる。使っている行があると `apply` が失敗するので、先にデータを移す。
 - MySQL は index の長さに上限 (3072 byte) があるので、複合 index の文字列の列には `max_length` を付ける。
 
-### クエリと relation (済。多対多と nested write は P3)
+### クエリと relation (済)
 
 - **join**: `inner_join<Fk>()` と `left_join<Fk>()` は `references()` を持つメンバを指定する。参照元と参照先の片方がクエリにあれば、もう片方を足す。同じテーブルは 2 回 join できない。`Expr<T...>` が参照するテーブルの型を持ち、`where` / `having` / `order_by` / `select` は join 済みの型だけを受ける。列名は `"table"."column"` で出力する。
 - **join した結果**: `all()` は `from<T>()` の `T` を返す。1 対多の join では同じ行が繰り返されるので、必要なら `distinct()` を付ける。join 先の列も読むときは `select<Row>` を使う。
@@ -141,7 +141,8 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - **upsert**: MySQL は衝突対象の列を指定できず、どの unique key でも発火する。MariaDB と MySQL で構文が違うので接続時に判別する。
 - **insert_many**: 自動採番や DEFAULT で省く列が変わる行と、文字列と Blob が合計 4 MiB を超える分は、別の文に分ける。
 - **エラー分類**: SQLite は拡張結果コード、PostgreSQL は SQLSTATE、MySQL は errno を例外型に変換する。lock 待ちの超過と SQLite の busy も `SerializationFailure` になる。
-- **多対多と nested write** (P3): どちらも 1 transaction で行う。中間テーブルは 2 つの FK を複合主キーにした struct である。
+- **多対多**: 中間テーブルは 2 つの FK を複合主キーにした struct である (違う形はコンパイルエラー)。`related` は中間テーブルと相手を `IN` で 500 件ずつ読むので、SQL の回数は行数に比例しない。相手の順序は不定である。`connect` は中間テーブルの FK の 2 列だけを挿入し、他の列は DB の DEFAULT になる。中間テーブルに複合主キー以外の unique 制約があると、MySQL / MariaDB ではその衝突も何もせずに終わる (他の DB は `UniqueViolation`)。
+- **nested write**: `create_with` は親と子を 1 transaction で挿入する。子が持っていた FK の値は親のキーで上書きする。採番 id を返すため子は 1 行ずつ挿入するので、SQL の回数は子の数に比例する。
 - **timeout**: PostgreSQL は `statement_timeout`、MariaDB は `max_statement_time`、MySQL は `max_execution_time` (SELECT だけに効く)、SQLite は progress handler を使う。SQLite の lock 待ち (5 秒) は中断できない。超えた文は `orm::Error` になる。
 - **for_update**: SQLite では何もしない。PostgreSQL は `left_join`、`distinct`、`group_by`、集計との併用をエラーにする。
 
@@ -275,10 +276,9 @@ auto authors = db.from<User>().inner_join<^^Post::author_id>().where(col<^^Post:
 auto authors = db.parents<^^Post::author_id>(posts);    // 済: id -> User
 auto by_user = db.children<^^Post::author_id>(users);   // 済: id -> vector<Post>
 
-// P3
 auto tags = db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users);  // id -> vector<Tag>
-db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);
-db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);
+db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);          // 重複は何もしない
+db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);       // 削除した行数
 auto [saved, saved_posts] = db.create_with<^^Post::author_id>(
     User{.email = "b@example.com", .name = "bob"},
     std::vector{Post{.title = "first"}});
@@ -375,7 +375,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 16 件、うち doctest 58 ケース)。phase 2 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 18 件、うち doctest 67 ケース)。phase 3 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -390,12 +390,13 @@ cmake --build build && ctest --test-dir build
 | 別テーブルの列、型違いの値、実行時文字列の生SQL、複合 index の未知の列名 | コンパイルエラーになる (CTest) |
 | エラー分類、`on_query`、bind 上限を超える `insert_many`、upsert、join、集計 | 3 DB で成功 |
 | retry、statement timeout、プール取得の timeout | 3 DB で成功 |
+| 多対多の重複・存在しない参照・自テーブル同士、`create_with` の rollback と FK の上書き | 3 DB で成功 (macOS) |
 | 2 接続の deadlock と再試行 | PostgreSQL と MariaDB で成功 |
 | 未 join の列、`select` の割り当て漏れと型違い、無関係な FK の join | コンパイルエラーになる (CTest) |
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
-| テスト戦略の T-1〜T-14 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
+| テスト戦略の T-1〜T-15 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
 | 本物の MySQL 8.4 サーバー (CI) | 成功 |
@@ -475,7 +476,7 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-12 | 同じ fixture とクエリが 3 DB で同じ結果になる: NULL の並び、大文字小文字、空集合の集計、`limit` / `offset` | 方言差 | 3 DB | 2 | 一部 |
 | T-13 | 並行: 直列化失敗と deadlock の retry、行 lock、同時 upsert、`Pool` を多 thread で枯渇させる | 並行 | 3 DB | 2 | 済 |
 | T-14 | 接続をサーバー側で切ると `ConnectionError` になり、`Pool` は壊れた接続を再利用しない | 失敗復旧 | PostgreSQL、MySQL / MariaDB | 2 | 済 |
-| T-15 | relation: SQL の回数が行数に比例しない。子の失敗で親も rollback される | 統合 / 性能 | 3 DB | 3 | 未 |
+| T-15 | relation: SQL の回数が行数に比例しない。子の失敗で親も rollback される | 統合 / 性能 | 3 DB | 3 | 済 |
 | T-16 | 全型・制約・index を持つモデルを apply した後、`generate` が何も作らず、2 回目の `apply` も空 | 差分の冪等性 | 3 DB | 4 | 一部 |
 | T-17 | up → down → up でスキーマが一致し、rename した列と残る列のデータが保たれる | 往復 | 3 DB | 4 | 未 |
 | T-18 | 行がある状態で型変更、NOT NULL 化、主キー変更、テーブル作り直しを行う。適用できない変更は失敗し、元の行が残る | データ保持 | 3 DB | 4 | 一部 |
@@ -494,14 +495,14 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜2 は実装済みで、CI で確認した。phase 3 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜3 は実装済みで、CI で確認した。phase 4 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る |
 | 1 (済) | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
 | 2 (済) | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
-| 3 | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルの join | 2 | 失敗時に親子がまとめて rollback される |
+| 3 (済) | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルと `IN` | 2 | 失敗時に親子がまとめて rollback される |
 | 4 | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
 | 5 | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
 | 6 | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
@@ -551,9 +552,9 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 3-1 | `related` | `Db` | SQL の発行回数が行数に比例しない |
-| 3-2 | `connect` / `disconnect` | `Db` | 重複の connect は何もしない |
-| 3-3 | `create_with` | `Db` | 子の失敗で親も rollback される |
+| 3-1 (済) | `related` | `Db` | SQL の発行回数が行数に比例しない |
+| 3-2 (済) | `connect` / `disconnect` | `Db` | 重複の connect は何もしない |
+| 3-3 (済) | `create_with` | `Db` | 子の失敗で親も rollback される |
 
 #### phase 4: migration 強化
 
@@ -627,7 +628,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | `orm` | `Agg<R, T...>`, `As<...>` | 集計式と射影の 1 項目 | 済 | `orm::count(col).as<^^Row::n>()` | `Row` との対応をコンパイル時に検査 |
 | `orm` | `Conflict<T>`, `OnConflict<T>` | upsert の指定 | 済 | `on_conflict<^^User::email>()` | 方言ごとの構文を作る |
 | `orm` | `QueryEvent`, `TxOptions`, `Isolation` | ログと transaction 設定 | 済 | `db.on_query`、`db.transaction(opts, fn)` | `Db` で時間を測る |
-| `orm` | `Db` | CRUD、relation、transaction | 済 (P3 で追加) | `orm::Db db(orm::sqlite(path));` | `Driver` を 1 つ所有 |
+| `orm` | `Db` | CRUD、relation、transaction | 済 | `orm::Db db(orm::sqlite(path));` | `Driver` を 1 つ所有 |
 | `orm` | `Pool` (`Return`, `Handle`) | 接続プール | 済 | `pool.acquire()` | `unique_ptr` の deleter で返却 |
 | `orm` | `Executor`, `AsyncDb`, `Task<R>` | async | P6 | `co_await adb.run(fn)` | job queue と coroutine の再開 |
 | `orm::migrate` | `Plan` | 生成 SQL と破壊的変更の一覧 | 済 (P4 で追加) | `diff(old, now, dialect)` | up と down の両方向に使う |
@@ -726,7 +727,7 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   │   └── wrong_ca.pem         # 拒否テスト用の無関係な CA: 済 (0)
 │   ├── test_types.cpp           # 型、複合 index とその migration: 済
 │   ├── test_query.cpp           # 済
-│   ├── test_relation.cpp        # 新規 (3)
+│   ├── test_relation.cpp        # 済 (3)
 │   ├── test_introspect.cpp      # 新規 (5)
 │   ├── test_async.cpp           # 新規 (6)
 │   ├── compile_fail/

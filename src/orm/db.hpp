@@ -30,6 +30,24 @@ template <class T> T read_row(const std::vector<Value>& row) {
   }
   return out;
 }
+// references() を持つメンバの参照先メンバと、その struct。
+template <std::meta::info Fk> consteval std::meta::info referenced_key() {
+  static_assert(find_attr(Fk, Attr::references).has_value(), "relation needs a member with references()");
+  return find_attr(Fk, Attr::references)->target;
+}
+template <std::meta::info Fk> using Referenced = [:std::meta::parent_of(referenced_key<Fk>()):];
+// J の主キーが a と b の 2 つだけか。
+template <class J> consteval bool primary_key_is(std::meta::info a, std::meta::info b) {
+  for(auto m : members<J>())
+    if(find_attr(m, Attr::primary_key).has_value() != (m == a || m == b)) return false;
+  return true;
+}
+// 多対多の中間テーブルは、2 つの FK を複合主キーにした struct。
+template <std::meta::info A, std::meta::info B> consteval void check_join_table() {
+  static_assert(A != B && std::meta::parent_of(A) == std::meta::parent_of(B), "many-to-many needs two different members of one join table");
+  using J = [:std::meta::parent_of(A):];
+  static_assert(primary_key_is<J>(A, B), "the two foreign keys must be the composite primary key of the join table");
+}
 } // namespace detail
 
 class Db;
@@ -188,7 +206,12 @@ public:
     }
     std::map<K, Parent> out;
     for_chunks(keys, [&](const std::vector<K>& chunk) {
-      for(auto& p : from<Parent>().where(col<Key>.in(chunk)).all()) out.emplace(p.[:Key:], p);
+      for(auto& p : from<Parent>().where(col<Key>.in(chunk)).all()) {
+        if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable)
+          out.emplace(*(p.[:Key:]), p);
+        else
+          out.emplace(p.[:Key:], p);
+      }
     });
     return out;
   }
@@ -198,7 +221,13 @@ public:
     using Child = typename Col<Fk>::Model;
     using K = typename Col<Key>::V;
     std::vector<K> keys;
-    for(auto& p : parents) keys.push_back(p.[:Key:]);
+    for(auto& p : parents) {
+      if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable) { // NULL のキーは子を持たない
+        if(p.[:Key:]) keys.push_back(*(p.[:Key:]));
+      } else {
+        keys.push_back(p.[:Key:]);
+      }
+    }
     std::map<K, std::vector<Child>> out;
     for_chunks(keys, [&](const std::vector<K>& chunk) {
       std::vector<typename Col<Fk>::V> values(chunk.begin(), chunk.end());
@@ -207,6 +236,66 @@ public:
           out[*(c.[:Fk:])].push_back(c);
         else
           out[c.[:Fk:]].push_back(c);
+      }
+    });
+    return out;
+  }
+
+  // ---- 多対多 (A と B は中間テーブルの 2 つの FK。A の参照先が起点) ----
+  // 戻り値は起点のキー -> 相手の一覧 (順序は不定)。中間テーブルと相手を IN で読む。
+  template <std::meta::info A, std::meta::info B> auto related(const std::vector<detail::Referenced<A>>& sources) {
+    detail::check_join_table<A, B>();
+    using K = typename Col<detail::referenced_key<A>()>::V;
+    const auto links = children<A>(sources);
+    std::vector<typename Col<A>::Model> all;
+    for(auto& [key, rows] : links) all.insert(all.end(), rows.begin(), rows.end());
+    const auto targets = parents<B>(all);
+    std::map<K, std::vector<detail::Referenced<B>>> out;
+    for(auto& [key, rows] : links)
+      for(auto& link : rows)
+        // 2 つの SELECT の間に相手が消えていれば飛ばす。
+        if(auto it = targets.find(link.[:B:]); it != targets.end()) out[key].push_back(it->second);
+    return out;
+  }
+  // 関連を追加する。すでにあれば何もしない。存在しない行との関連は ForeignKeyViolation。
+  template <std::meta::info A, std::meta::info B> void connect(const detail::Referenced<A>& a, const detail::Referenced<B>& b) {
+    detail::check_join_table<A, B>();
+    static constexpr const char* table = table_name<typename Col<A>::Model>;
+    const std::vector<const char*> cols{Col<A>::name, Col<B>::name};
+    Frag f = insert_frag(table, cols, {to_value(a.[:detail::referenced_key<A>():]), to_value(b.[:detail::referenced_key<B>():])});
+    add_on_conflict(f, table, cols, {});
+    run(f);
+  }
+  // 関連を削除する。戻り値は削除した行数 (関連がなければ 0)。両側の行は残る。
+  template <std::meta::info A, std::meta::info B> std::int64_t disconnect(const detail::Referenced<A>& a, const detail::Referenced<B>& b) {
+    detail::check_join_table<A, B>();
+    Frag f;
+    f.add("DELETE FROM ").id(table_name<typename Col<A>::Model>);
+    f.add(" WHERE ").id(Col<A>::name).add(" = ").val(to_value(a.[:detail::referenced_key<A>():]));
+    f.add(" AND ").id(Col<B>::name).add(" = ").val(to_value(b.[:detail::referenced_key<B>():]));
+    return run(f).affected;
+  }
+
+  // ---- nested write ----
+  // 親を挿入し、子の Fk に親のキーを入れて (元の値は上書き) 挿入する。全体が 1 transaction。
+  // 採番 id を返すため、子は 1 行ずつ挿入する。
+  template <std::meta::info Fk> auto create_with(const detail::Referenced<Fk>& parent, std::vector<typename Col<Fk>::Model> children) {
+    static constexpr std::meta::info Key = detail::referenced_key<Fk>();
+    static_assert(std::same_as<typename Col<Fk>::V, typename Col<Key>::V>, "the foreign key and the referenced member must have the same type");
+    std::pair<detail::Referenced<Fk>, std::vector<typename Col<Fk>::Model>> out;
+    transaction([&] {
+      out.first = insert(parent);
+      // MySQL は DB が補完したキーを返せない。NULL のまま子を入れると親のない行になる。
+      if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable) {
+        if(!out.first.[:Key:]) throw Error("create_with: the referenced key of the parent is NULL");
+      }
+      out.second.clear();
+      for(auto child : children) {
+        if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable)
+          child.[:Fk:] = *(out.first.[:Key:]);
+        else
+          child.[:Fk:] = out.first.[:Key:];
+        out.second.push_back(insert(std::move(child)));
       }
     });
     return out;
