@@ -54,9 +54,11 @@ void SqliteDriver::check(int rc) const {
 }
 
 Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
+  // SQLite は NUL より後ろを読まないので、黙って切り詰めないように拒否する。
+  if(sql.find('\0') != std::string_view::npos) throw Error("sqlite: SQL cannot contain NUL");
   sqlite3_stmt* raw = nullptr;
   const char* tail = nullptr;
-  check(sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &raw, &tail));
+  check(sqlite3_prepare_v2(db_, sql.data(), detail::int_length(sql.size()), &raw, &tail));
   const Stmt st(raw);
   if(!raw) throw Error("sqlite: empty statement");
   // 2 文目 (stacked query) は黙って捨てず拒否する。
@@ -66,7 +68,7 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
   if(rc_tail != SQLITE_OK || next) throw Error("sqlite: only one statement per call");
   if(sqlite3_bind_parameter_count(raw) != static_cast<int>(params.size())) throw Error("sqlite: parameter count mismatch");
 
-  for(int i = 0; i < static_cast<int>(params.size()); ++i) {
+  for(int i = 0; i < detail::int_length(params.size()); ++i) {
     const Value& v = params[i];
     int rc;
     if(auto* n = std::get_if<std::int64_t>(&v))

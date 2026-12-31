@@ -11,6 +11,7 @@ struct QueryState {
   Frag group;
   std::optional<Frag> having;
   std::vector<Frag> order;
+  std::vector<std::string_view> outer; // left join したテーブル (列が NULL になりうる)
   std::optional<std::int64_t> limit, offset;
   bool distinct = false, for_update = false, all = false;
 };
@@ -53,7 +54,13 @@ public:
     detail::and_also(s_.where, e.f);
     return *this;
   }
-  template <class... C> Query& group_by(C...) {
+  // 列か式だけを受け付ける (文字列の列名は渡せない)。
+  template <class... C>
+    requires(requires {
+      typename C::Scope;
+      C::ref();
+    } && ...)
+  Query& group_by(C...) {
     static_assert((usable<C>() && ...), "group_by() uses a table that is not joined");
     ((s_.group.add(s_.group.parts.empty() ? "" : ", ").add(C::ref())), ...);
     return *this;
@@ -72,7 +79,10 @@ public:
   template <std::meta::info Fk> auto left_join() const { return join<Fk>(" LEFT JOIN "); }
   template <class... U> Query& order_by(const Order<U...>& o) {
     static_assert(joined(std::type_identity<Order<U...>>{}), "order_by() uses a table that is not joined");
-    s_.order.push_back(o.f);
+    Frag f = o.f;
+    // NULL の並びを SQLite / MySQL (昇順で先頭) に揃える。NULL にならない列には付けない (index を使えるように)。
+    if(db_.dialect() == Dialect::postgres && (o.nullable || (std::ranges::contains(s_.outer, std::string_view(table_name<U>)) || ...))) f.add(o.desc ? " NULLS LAST" : " NULLS FIRST");
+    s_.order.push_back(std::move(f));
     return *this;
   }
   Query& limit(std::int64_t n) {
@@ -147,6 +157,7 @@ private:
     using New = std::conditional_t<has<Child>, Parent, Child>;
     detail::QueryState s = s_;
     s.joins.add(kind).id(table_name<New>).add(" ON ").add(Col<Fk>::ref()).add(" = ").add(Col<Key>::ref());
+    if(std::string_view(kind) == " LEFT JOIN ") s.outer.push_back(table_name<New>);
     return Query<T, J..., New>(db_, std::move(s));
   }
   void add_where(Frag& f) const {

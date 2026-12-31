@@ -76,6 +76,7 @@ template <class... T> Expr<T...> operator!(const Expr<T...>& a) {
 
 template <class... T> struct Order {
   Frag f;
+  bool desc = false, nullable = false;
 };
 template <class T> struct Assign {
   std::string column;
@@ -124,8 +125,8 @@ template <class R, class... T> struct Agg {
   template <detail::lossy<V> A> Expr<T...> operator<=(A) const = delete;
   template <detail::lossy<V> A> Expr<T...> operator>(A) const = delete;
   template <detail::lossy<V> A> Expr<T...> operator>=(A) const = delete;
-  Order<T...> asc() const { return {Frag(f).add(" ASC")}; }
-  Order<T...> desc() const { return {Frag(f).add(" DESC")}; }
+  Order<T...> asc() const { return {Frag(f).add(" ASC"), false, unwrap_optional<R>::nullable}; }
+  Order<T...> desc() const { return {Frag(f).add(" DESC"), true, unwrap_optional<R>::nullable}; }
   template <std::meta::info Out> As<Out, R, T...> as() const { return {f}; }
 };
 
@@ -211,7 +212,7 @@ template <std::meta::info M> struct Col {
     e.f.add(")");
     return e;
   }
-  // like はパターンをそのまま使う。ユーザー入力の部分一致には contains/starts_with を使う。
+  // like はパターンをそのまま使う。ユーザー入力の部分一致には contains/starts_with/ends_with を使う。
   Expr<Model> like(std::string pattern) const
     requires std::same_as<V, std::string>
   {
@@ -227,6 +228,11 @@ template <std::meta::info M> struct Col {
   {
     return escaped_like(escape(s) + "%");
   }
+  Expr<Model> ends_with(std::string_view s) const
+    requires std::same_as<V, std::string>
+  {
+    return escaped_like("%" + escape(s));
+  }
   Expr<Model> is_null() const
     requires unwrap_optional<Field>::nullable
   {
@@ -234,8 +240,8 @@ template <std::meta::info M> struct Col {
     e.f.add(" IS NULL");
     return e;
   }
-  Order<Model> asc() const { return {ref().add(" ASC")}; }
-  Order<Model> desc() const { return {ref().add(" DESC")}; }
+  Order<Model> asc() const { return {ref().add(" ASC"), false, unwrap_optional<Field>::nullable}; }
+  Order<Model> desc() const { return {ref().add(" DESC"), true, unwrap_optional<Field>::nullable}; }
   Assign<Model> set(const Field& v) const { return {name, to_value(v)}; }
   template <detail::lossy<V> A> Assign<Model> set(A) const = delete;
   template <std::meta::info Out> As<Out, Field, Model> as() const { return {ref()}; }

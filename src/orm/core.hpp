@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -67,5 +68,13 @@ struct Driver {
 };
 
 std::string quote_ident(Dialect d, std::string_view name);
+
+namespace detail {
+// 長さを int で受け取る C API に渡す前に検査する。切り詰めて渡さない。
+inline int int_length(std::size_t n) {
+  if(n > static_cast<std::size_t>(std::numeric_limits<int>::max())) throw Error("length exceeds INT_MAX");
+  return static_cast<int>(n);
+}
+} // namespace detail
 
 } // namespace orm

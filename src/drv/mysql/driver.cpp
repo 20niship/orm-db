@@ -5,7 +5,36 @@
 
 namespace orm {
 
-MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
+namespace {
+MYSQL* init() {
+  // mysql_init() が暗黙に行う library の初期化は thread safe でないので、先に 1 回だけ行う。
+  static const int library = mysql_library_init(0, nullptr, nullptr);
+  return library ? nullptr : mysql_init(nullptr);
+}
+
+// サーバーのエラー文のうち、値を含むものは定型文にする。末尾の列名・key 名は残す。
+std::string redact(const char* msg, unsigned code) {
+  const std::string_view text = msg;
+  const auto suffix = [&](std::string_view marker) {
+    const auto p = text.rfind(marker);
+    return p == text.npos ? std::string() : std::string(text.substr(p));
+  };
+  switch(code) {
+    case 1062:
+    case 1586: return "duplicate entry" + suffix(" for key ");
+    case 1292:
+    case 1366:
+    case 1367:
+    case 1411:
+    case 1525:
+    case 1690:
+    case 1761: return "invalid data (errno " + std::to_string(code) + ")" + suffix(" for column ");
+    default: return std::string(text);
+  }
+}
+} // namespace
+
+MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(init()) {
   if(!conn_) throw Error("mysql: out of memory");
   const unsigned timeout = 10;
   mysql_options(conn_, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
@@ -55,8 +84,9 @@ Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
 }
 
 [[noreturn]] void MysqlDriver::fail(const char* msg, unsigned code) {
-  if(code >= 2000 && code < 3000) broken_ = true; // client 側エラーは接続を捨てる
-  const std::string text = std::string("mysql: ") + msg;
+  // client 側エラーと、サーバーが接続を切ったエラーは接続を捨てる。
+  if((code >= 2000 && code < 3000) || code == 1053 || code == 1927 || code == 4031) broken_ = true;
+  const std::string text = "mysql: " + redact(msg, code);
   // deadlock などは transaction 全体が rollback され、以降の文は autocommit になる。
   if(code == 1020 || code == 1213) rolled_back_ = true;
   // errno は MySQL と MariaDB で番号が重ならないものだけを使う。
