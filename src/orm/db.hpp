@@ -30,6 +30,24 @@ template <class T> T read_row(const std::vector<Value>& row) {
   }
   return out;
 }
+// references() を持つメンバの参照先メンバと、その struct。
+template <std::meta::info Fk> consteval std::meta::info referenced_key() {
+  static_assert(find_attr(Fk, Attr::references).has_value(), "relation needs a member with references()");
+  return find_attr(Fk, Attr::references)->target;
+}
+template <std::meta::info Fk> using Referenced = [:std::meta::parent_of(referenced_key<Fk>()):];
+// J の主キーが a と b の 2 つだけか。
+template <class J> consteval bool primary_key_is(std::meta::info a, std::meta::info b) {
+  for(auto m : members<J>())
+    if(find_attr(m, Attr::primary_key).has_value() != (m == a || m == b)) return false;
+  return true;
+}
+// 多対多の中間テーブルは、2 つの FK を複合主キーにした struct。
+template <std::meta::info A, std::meta::info B> consteval void check_join_table() {
+  static_assert(A != B && std::meta::parent_of(A) == std::meta::parent_of(B), "many-to-many needs two different members of one join table");
+  using J = [:std::meta::parent_of(A):];
+  static_assert(primary_key_is<J>(A, B), "the two foreign keys must be the composite primary key of the join table");
+}
 } // namespace detail
 
 class Db;
@@ -212,6 +230,22 @@ public:
     return out;
   }
 
+  // ---- 多対多 (A と B は中間テーブルの 2 つの FK。A の参照先が起点) ----
+  // 戻り値は起点のキー -> 相手の一覧 (順序は不定)。中間テーブルと相手を IN で読む。
+  template <std::meta::info A, std::meta::info B> auto related(const std::vector<detail::Referenced<A>>& sources) {
+    detail::check_join_table<A, B>();
+    using K = typename Col<detail::referenced_key<A>()>::V;
+    const auto links = children<A>(sources);
+    std::vector<typename Col<A>::Model> all;
+    for(auto& [key, rows] : links) all.insert(all.end(), rows.begin(), rows.end());
+    const auto targets = parents<B>(all);
+    std::map<K, std::vector<detail::Referenced<B>>> out;
+    for(auto& [key, rows] : links)
+      for(auto& link : rows)
+        // 2 つの SELECT の間に相手が消えていれば飛ばす。
+        if(auto it = targets.find(link.[:B:]); it != targets.end()) out[key].push_back(it->second);
+    return out;
+  }
   // ---- transaction (入れ子は SAVEPOINT)。例外で rollback ----
   template <class F> void transaction(F&& body) { transaction(TxOptions{}, body); }
   // retries を指定すると body は複数回実行される。isolation と retries は一番外側でだけ指定できる。
