@@ -123,6 +123,7 @@ if(ORM_BUILD_TESTS)
       ENVIRONMENT LC_ALL=C
       RESOURCE_LOCK build_dir)
   endfunction()
+  orm_compile_fail(unknown_index_column "names an unknown column")
   orm_compile_fail(other_table_column "cannot convert 'orm::Expr<Post>' to 'const orm::Expr<User>&'")
   orm_compile_fail(value_type_mismatch "invalid conversion from 'const char\\*' to 'orm::Col<")
   orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")

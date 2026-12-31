@@ -81,7 +81,145 @@ struct Doc {
   std::optional<orm::Json> extra;
 };
 
+// 列名指定と複合 index / unique。n2 で追加、n3 で列の rename、n4 で削除する。
+namespace n1 {
+struct User {
+  [[= orm::primary_key]] std::int64_t id;
+};
+struct[[= orm::table("entry")]] Entry {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::references(^^User::id, orm::OnDelete::cascade)]] std::int64_t author_id;
+  [[= orm::column("user-title")]] std::string title;
+  std::string slug;
+};
+} // namespace n1
+namespace n2 {
+using n1::User;
+struct[[ = orm::table("entry"), = orm::composite_unique("author_id,user-title"), = orm::composite_index("user-title,slug") ]] Entry {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::references(^^User::id, orm::OnDelete::cascade)]] std::int64_t author_id;
+  [[= orm::column("user-title")]] std::string title;
+  std::string slug;
+};
+} // namespace n2
+namespace n3 {
+using n1::User;
+struct[[ = orm::table("entry"), = orm::composite_unique("author_id,headline"), = orm::composite_index("headline,slug") ]] Entry {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::references(^^User::id, orm::OnDelete::cascade)]] std::int64_t author_id;
+  [[ = orm::column("headline"), = orm::renamed_from("user-title") ]] std::string title;
+  std::string slug;
+};
+} // namespace n3
+namespace n4 {
+using n1::User;
+struct[[= orm::table("entry")]] Entry {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::references(^^User::id, orm::OnDelete::cascade)]] std::int64_t author_id;
+  [[= orm::column("headline")]] std::string title;
+  std::string slug;
+};
+} // namespace n4
+
+// 文字列の列を enum と Uuid にし、CHECK を持つテーブルを rename する。
+namespace c1 {
+struct[[= orm::table("conv")]] Conv {
+  [[= orm::primary_key]] std::int64_t id;
+  std::string kind;
+  std::string key;
+};
+} // namespace c1
+namespace c2 {
+struct[[= orm::table("conv")]] Conv {
+  [[= orm::primary_key]] std::int64_t id;
+  e1::Kind kind;
+  orm::Uuid key;
+};
+} // namespace c2
+namespace c3 {
+struct[[ = orm::table("conv2"), = orm::renamed_from("conv") ]] Conv {
+  [[= orm::primary_key]] std::int64_t id;
+  e2::Kind kind;
+  orm::Uuid key;
+};
+} // namespace c3
+
 } // namespace
+
+TEST_CASE("文字列から enum / Uuid への型変更と、CHECK のあるテーブルの rename") {
+  const auto key = orm::Uuid::v7();
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::drop_tables(db, {"conv", "conv2", "_orm_migrations"});
+      const auto dir = test::temp(std::string("conv_") + backend.name);
+      const auto step = [&](const char* name, const orm::Schema& s) {
+        CHECK(orm::migrate::generate(dir, name, s, db.dialect(), true).has_value());
+        CHECK(orm::migrate::apply(db, dir).size() == 1);
+        CHECK_FALSE(orm::migrate::generate(dir, "again", s, db.dialect()).has_value());
+      };
+      step("a", orm::schema_of<c1::Conv>());
+      db.insert(c1::Conv{1, "b", key.str()});
+      step("b", orm::schema_of<c2::Conv>());
+      CHECK(db.from<c2::Conv>().where(col<^^c2::Conv::key> == key).first()->kind == e1::Kind::b);
+      step("c", orm::schema_of<c3::Conv>());
+      db.insert(c3::Conv{2, e2::Kind::c, key});
+      CHECK(db.from<c3::Conv>().count() == 2);
+      CHECK_THROWS_AS(db.query("INSERT INTO conv2 VALUES (3, 'z', '')"), orm::Error);
+      std::filesystem::remove_all(dir);
+      test::drop_tables(db, {"conv2", "_orm_migrations"});
+    }
+  }
+}
+
+TEST_CASE("列名指定と複合 index / unique の追加、列の rename、削除が migration できる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::drop_tables(db, {"Post", "entry", "User", "_orm_migrations"});
+      const auto dir = test::temp(std::string("index_") + backend.name);
+      const auto step = [&](const char* name, const orm::Schema& s, bool force) {
+        CHECK(orm::migrate::generate(dir, name, s, db.dialect(), force).has_value());
+        CHECK(orm::migrate::apply(db, dir).size() == 1);
+        CHECK_FALSE(orm::migrate::generate(dir, "again", s, db.dialect()).has_value());
+      };
+      // MySQL は index を付ける文字列の列が LONGTEXT から VARCHAR(255) に変わる (型変更)。
+      const bool mysql = db.dialect() == orm::Dialect::mysql;
+      step("a", orm::schema_of<n1::Entry, n1::User>(), false);
+      db.insert(n1::User{1});
+      db.insert(n1::Entry{1, 1, "t", "s"});
+      step("b", orm::schema_of<n2::Entry, n2::User>(), mysql);
+      const n2::Entry dup{2, 1, "t", "other"};
+      CHECK_THROWS_AS(db.insert(dup), orm::Error);
+      step("c", orm::schema_of<n3::Entry, n3::User>(), false);
+      CHECK(db.from<n3::Entry>().where(col<^^n3::Entry::title> == "t").count() == 1);
+      const n3::Entry renamed{2, 1, "t", "other"};
+      CHECK_THROWS_AS(db.insert(renamed), orm::Error);
+      step("d", orm::schema_of<n4::Entry, n4::User>(), mysql);
+      db.insert(n4::Entry{2, 1, "t", "other"});
+      const n4::Entry orphan{3, 99, "t", "s"};
+      CHECK_THROWS_AS(db.insert(orphan), orm::Error); // FK は残る
+      struct Row {
+        std::int64_t n;
+      };
+      CHECK(db.query_as<Row>("SELECT COUNT(*) AS n FROM entry").at(0).n == 2);
+      std::filesystem::remove_all(dir);
+      test::drop_tables(db, {"Post", "entry", "User", "_orm_migrations"});
+    }
+  }
+}
+
+TEST_CASE("snapshot は enum、Decimal、複合 index を保持する") {
+  const auto schema = orm::schema_of<Account, Wallet, n2::Entry, n2::User>();
+  const auto text = orm::migrate::serialize(schema);
+  const auto read = orm::migrate::parse(text);
+  CHECK(orm::migrate::serialize(read) == text);
+  CHECK(read.at(0).columns.at(1).values == std::vector<std::string>{"member", "admin"});
+  CHECK(read.at(1).columns.at(1).precision == 12);
+  CHECK(read.at(1).columns.at(1).scale == 2);
+  CHECK(read.at(2).indexes == schema.at(2).indexes);
+  CHECK(read.at(2).indexes.size() == 2);
+}
 
 TEST_CASE("Uuid の parse と v7") {
   const std::string text = "0190f5e0-7b3a-7cde-8f01-23456789abcd";

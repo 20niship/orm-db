@@ -16,6 +16,11 @@ std::string serialize(const Schema& s) {
       for(auto& v : c.values) o << ' ' << std::quoted(v);
       o << '\n';
     }
+    for(auto& i : t.indexes) {
+      o << "I " << i.unique << ' ' << i.columns.size();
+      for(auto& c : i.columns) o << ' ' << std::quoted(c);
+      o << '\n';
+    }
   }
   return o.str();
 }
@@ -45,6 +50,12 @@ Schema parse(const std::string& text) {
       c.type = Type(type);
       c.on_delete = OnDelete(on_delete);
       s.back().columns.push_back(std::move(c));
+    } else if(tag == "I" && version >= 2 && !s.empty()) {
+      IndexDef i;
+      std::size_t n = 0;
+      in >> i.unique >> n;
+      for(std::string c; n && in >> std::quoted(c); --n) i.columns.push_back(c);
+      s.back().indexes.push_back(std::move(i));
     } else {
       throw Error("broken snapshot");
     }

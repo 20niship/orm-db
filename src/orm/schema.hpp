@@ -11,10 +11,10 @@ enum class OnDelete { no_action, cascade, set_null, restrict_ };
 
 // すべての annotation は 1 つの型にまとめる (取り出し側が単純になる)。
 struct Attr {
-  enum Kind { primary_key, auto_increment, unique, index, max_length, default_sql, references, renamed_from, table };
+  enum Kind { primary_key, auto_increment, unique, index, max_length, default_sql, references, renamed_from, table, column, composite_index, composite_unique };
   Kind kind;
   int number = 0;
-  char text[64] = {};
+  char text[128] = {};
   std::meta::info target = {};
   OnDelete on_delete = OnDelete::no_action;
 };
@@ -23,7 +23,7 @@ namespace detail {
 consteval Attr with_text(Attr::Kind kind, const char* s) {
   Attr a{kind};
   for(int i = 0; s[i]; ++i) {
-    if(i >= 63) throw "annotation text is too long (max 63)";
+    if(i >= 127) throw "annotation text is too long (max 127)";
     a.text[i] = s[i];
   }
   return a;
@@ -50,6 +50,17 @@ consteval Attr renamed_from(const char* s) {
 consteval Attr table(const char* s) {
   return detail::with_text(Attr::table, s);
 }
+// DB の列名。C++ の名前にできない列に使う。
+consteval Attr column(const char* s) {
+  return detail::with_text(Attr::column, s);
+}
+// struct に付ける複合 index / unique。"a,b" のように DB の列名をカンマで区切る (空白は入れない)。
+consteval Attr composite_index(const char* columns) {
+  return detail::with_text(Attr::composite_index, columns);
+}
+consteval Attr composite_unique(const char* columns) {
+  return detail::with_text(Attr::composite_unique, columns);
+}
 
 template <class T> consteval auto members() {
   return std::define_static_array(std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()));
@@ -68,6 +79,7 @@ consteval const char* table_name_of(std::meta::info type) {
   return std::define_static_string(std::meta::identifier_of(type));
 }
 consteval const char* column_name_of(std::meta::info member) {
+  if(auto a = find_attr(member, Attr::column)) return std::define_static_string(std::string_view(a->text));
   return std::define_static_string(std::meta::identifier_of(member));
 }
 
@@ -84,11 +96,18 @@ struct Column {
   OnDelete on_delete = OnDelete::no_action;
   int precision = 0, scale = 0;      // Decimal
   std::vector<std::string> values{}; // enum の列挙子の名前
+  bool composite = false;            // 複合 index の列 (diff が設定する。保存しない)
+};
+struct IndexDef {
+  std::vector<std::string> columns;
+  bool unique = false;
+  bool operator==(const IndexDef&) const = default;
 };
 struct Table {
   std::string name;
   std::vector<Column> columns;
   std::string renamed_from;
+  std::vector<IndexDef> indexes{}; // 複合 index / unique
 
   const Column* find(std::string_view n) const {
     for(auto& c : columns)
@@ -129,6 +148,30 @@ consteval const char* renamed_of(std::meta::info type) {
   auto a = find_attr(type, Attr::renamed_from);
   return std::define_static_string(a ? std::string_view(a->text) : std::string_view());
 }
+struct StaticIndex {
+  const char* columns; // カンマ区切り
+  bool unique;
+};
+template <class T> consteval auto composite_indexes() {
+  std::vector<StaticIndex> out;
+  for(auto annotation : std::meta::annotations_of_with_type(^^T, ^^Attr)) {
+    const Attr a = std::meta::extract<Attr>(annotation);
+    if(a.kind != Attr::composite_index && a.kind != Attr::composite_unique) continue;
+    // 列名の打ち間違いはコンパイルエラーにする。
+    std::string_view rest = a.text;
+    while(true) {
+      const auto comma = rest.find(',');
+      const auto name = rest.substr(0, comma);
+      bool found = false;
+      for(auto m : members<T>()) found = found || name == column_name_of(m);
+      if(!found) throw "composite_index / composite_unique names an unknown column";
+      if(comma == rest.npos) break;
+      rest.remove_prefix(comma + 1);
+    }
+    out.push_back({std::define_static_string(std::string_view(a.text)), a.kind == Attr::composite_unique});
+  }
+  return std::define_static_array(out);
+}
 } // namespace detail
 
 template <class T> Table table_of() {
@@ -144,6 +187,17 @@ template <class T> Table table_of() {
     if constexpr(requires { C::values(); }) col.values = C::values();
     if constexpr(requires { C::precision; }) col.precision = C::precision, col.scale = C::scale;
     t.columns.push_back(std::move(col));
+  }
+  static constexpr auto composites = detail::composite_indexes<T>();
+  for(const auto& index : composites) {
+    IndexDef def{{}, index.unique};
+    std::string_view rest = index.columns;
+    for(auto comma = rest.find(','); comma != rest.npos; comma = rest.find(',')) {
+      def.columns.emplace_back(rest.substr(0, comma));
+      rest.remove_prefix(comma + 1);
+    }
+    def.columns.emplace_back(rest);
+    t.indexes.push_back(std::move(def));
   }
   return t;
 }

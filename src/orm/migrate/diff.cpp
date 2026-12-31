@@ -36,7 +36,7 @@ struct Gen {
     if(c.max_len) return std::format("VARCHAR({})", c.max_len);
     if(d != Dialect::mysql) return "TEXT";
     // MySQL は TEXT に index/DEFAULT を付けられない。
-    const bool keyed = c.pk || c.unique || c.index || !c.ref_table.empty() || !c.def.empty();
+    const bool keyed = c.pk || c.unique || c.index || c.composite || !c.ref_table.empty() || !c.def.empty();
     return keyed ? "VARCHAR(255)" : "LONGTEXT";
   }
 
@@ -104,7 +104,8 @@ struct Gen {
 };
 
 struct Index {
-  std::string table, column;
+  std::string table;
+  std::vector<std::string> columns;
   bool unique;
   bool operator==(const Index&) const = default;
 };
@@ -116,11 +117,20 @@ struct Fk {
 
 std::map<std::string, Index> indexes(const Schema& s) {
   std::map<std::string, Index> out;
-  for(auto& t : s)
+  auto add = [&](const std::string& table, const std::vector<std::string>& columns, bool unique) {
+    std::string name = (unique ? "uq_" : "ix_") + table;
+    for(auto& c : columns) name += "_" + c;
+    const Index index{table, columns, unique};
+    // 列名の "_" のつなぎ方で、別の index が同じ名前になることがある。
+    if(const auto [it, added] = out.emplace(name, index); !added && it->second != index) throw Error("index names collide: " + name);
+  };
+  for(auto& t : s) {
     for(auto& c : t.columns) {
-      if(c.unique) out["uq_" + t.name + "_" + c.name] = {t.name, c.name, true};
-      if(c.index) out["ix_" + t.name + "_" + c.name] = {t.name, c.name, false};
+      if(c.unique) add(t.name, {c.name}, true);
+      if(c.index) add(t.name, {c.name}, false);
     }
+    for(auto& i : t.indexes) add(t.name, i.columns, i.unique);
+  }
   return out;
 }
 std::map<std::string, Fk> foreign_keys(const Schema& s) {
@@ -165,8 +175,15 @@ std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
 
 } // namespace
 
-Plan diff(Schema old, const Schema& now, Dialect d) {
+Plan diff(Schema old, const Schema& target, Dialect d) {
   const Gen g{d};
+  Schema now = target;
+  for(auto* schema : {&old, &now})
+    for(auto& t : *schema)
+      for(auto& i : t.indexes)
+        for(auto& name : i.columns)
+          for(auto& c : t.columns)
+            if(c.name == name) c.composite = true;
   Plan plan;
   auto& out = plan.statements;
   const bool sqlite = d == Dialect::sqlite, mysql = d == Dialect::mysql;
@@ -216,7 +233,7 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
             for(auto& xc : x.columns)
               if(xc.ref_table == t.name && xc.ref_column == oc.name) xc.ref_column = c.name;
           for(auto& [_, i] : old_ix)
-            if(i.table == t.name && i.column == oc.name) i.column = c.name;
+            if(i.table == t.name) std::ranges::replace(i.columns, oc.name, c.name);
           for(auto& [_, f] : old_fk) {
             if(f.table == t.name && f.column == oc.name) f.column = c.name;
             if(f.ref_table == t.name && f.ref_column == oc.name) f.ref_column = c.name;
@@ -310,8 +327,16 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
     else
       add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
   }
+  std::set<std::string> readded;
   for(auto& [name, i] : old_ix) {
     if(!find(now, i.table) || rebuild.contains(i.table) || has_same(new_ix, name, i)) continue;
+    // MySQL は FK の列で始まる index を FK に使っていると削除できないので、FK を付け直す。
+    if(mysql)
+      for(auto& [fk, f] : old_fk) {
+        if(f.table != i.table || f.column != i.columns.front() || !has_same(new_fk, fk, f) || !readded.insert(fk).second) continue;
+        out.push_back("ALTER TABLE " + g.q(f.table) + " DROP FOREIGN KEY " + g.q(fk));
+        add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
+      }
     out.push_back("DROP INDEX " + g.q(name) + (mysql ? " ON " + g.q(i.table) : ""));
   }
 
@@ -353,7 +378,9 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
 
   for(auto& [name, i] : new_ix) {
     if(!rebuild.contains(i.table) && has_same(old_ix, name, i)) continue;
-    out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + g.q(i.column) + ")");
+    std::string columns;
+    for(auto& c : i.columns) columns += (columns.empty() ? "" : ", ") + g.q(c);
+    out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + columns + ")");
   }
   return plan;
 }
