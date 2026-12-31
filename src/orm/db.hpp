@@ -1,6 +1,7 @@
 // 型付きクエリ、CRUD、relation、transaction、生SQL、接続プール。
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <map>
 
@@ -156,6 +157,14 @@ template <class T> T read_row(const std::vector<Value>& row) {
 
 class Db;
 
+// on_query に渡す 1 文の実行結果。bind 値は秘密情報を含みうるので持たない。
+struct QueryEvent {
+  std::string_view sql; // hook の中でだけ有効
+  std::chrono::nanoseconds elapsed;
+  std::int64_t rows; // 返した行数。行を返さない文は影響行数
+  bool failed;
+};
+
 template <class T> class Query {
 public:
   explicit Query(Db& db) : db_(db) {}
@@ -215,8 +224,8 @@ public:
   Dialect dialect() const { return driver_->dialect(); }
   bool healthy() const { return depth_ == 0 && driver_->ok(); }
   bool in_transaction() const { return depth_ > 0; }
-  // SQL 文だけを渡す。bind 値は秘密情報を含みうるので渡さない。
-  std::function<void(std::string_view)> log;
+  // 実行した文ごとに呼ぶ (失敗した文も)。hook が投げた例外は捨てる。
+  std::function<void(const QueryEvent&)> on_query;
 
   Rows run(std::string_view sql, std::span<const Value> params = {});
   Rows run(const Frag& f);

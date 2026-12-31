@@ -45,3 +45,31 @@ TEST_CASE("一意制約と FK 違反は専用の例外になる") {
     }
   }
 }
+
+TEST_CASE("on_query は SQL・行数・失敗を通知し、bind 値を含まない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      std::vector<std::string> sql;
+      std::vector<std::int64_t> rows;
+      int failed = 0;
+      db.on_query = [&](const orm::QueryEvent& e) {
+        sql.emplace_back(e.sql);
+        rows.push_back(e.rows);
+        failed += e.failed;
+        CHECK(e.elapsed.count() >= 0);
+        throw orm::Error("hook の例外は無視される");
+      };
+      db.insert(Author{0, "secret@example.com", "s", Role::member});
+      db.from<Author>().where(col<^^Author::email> == "secret@example.com").all();
+      db.from<Author>().where(col<^^Author::email> == "secret@example.com").update(col<^^Author::name>.set("t"));
+      CHECK_THROWS_AS(db.insert(Author{0, "secret@example.com", "s", Role::member}), orm::UniqueViolation);
+      REQUIRE(sql.size() == 4);
+      for(const auto& s : sql) CHECK(s.find("secret") == std::string::npos);
+      CHECK(rows[1] == 1);
+      CHECK(rows[2] == 1);
+      CHECK(failed == 1);
+    }
+  }
+}

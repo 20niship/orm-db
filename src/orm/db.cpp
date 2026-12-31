@@ -14,8 +14,24 @@ void Frag::render(Dialect d, std::string& sql, std::vector<Value>& params) const
 }
 
 Rows Db::run(std::string_view sql, std::span<const Value> params) {
-  if(log) log(sql);
-  return driver_->exec(sql, params);
+  if(!on_query) return driver_->exec(sql, params);
+  const auto start = std::chrono::steady_clock::now();
+  // hook の例外を外へ出すと、実行済みの文や COMMIT が失敗に見えてしまう。
+  const auto report = [&](std::int64_t rows, bool failed) noexcept {
+    try {
+      on_query({sql, std::chrono::steady_clock::now() - start, rows, failed});
+    } catch(...) {
+    }
+  };
+  Rows out;
+  try {
+    out = driver_->exec(sql, params);
+  } catch(...) {
+    report(0, true);
+    throw;
+  }
+  report(out.columns.empty() ? out.affected : static_cast<std::int64_t>(out.rows.size()), false);
+  return out;
 }
 
 Rows Db::run(const Frag& f) {

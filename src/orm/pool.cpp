@@ -26,7 +26,7 @@ void Pool::release(Db* raw) {
   std::unique_ptr<Db> db(raw);
   std::lock_guard lock(mutex_);
   if(db->healthy()) {
-    db->log = nullptr;
+    db->on_query = nullptr;
     idle_.push_back(std::move(db));
   } else {
     --open_;
