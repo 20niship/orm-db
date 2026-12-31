@@ -4,8 +4,10 @@ namespace orm {
 
 Frag detail::select_sql(const char* table, const Frag& list, const QueryState& s, Dialect d) {
   Frag f;
-  f.add("SELECT ").add(list).add(" FROM ").id(table).add(s.joins);
+  f.add(s.distinct ? "SELECT DISTINCT " : "SELECT ").add(list).add(" FROM ").id(table).add(s.joins);
   if(s.where) f.add(" WHERE ").add(*s.where);
+  if(!s.group.parts.empty()) f.add(" GROUP BY ").add(s.group);
+  if(s.having) f.add(" HAVING ").add(*s.having);
   for(std::size_t i = 0; i < s.order.size(); ++i) f.add(i ? ", " : " ORDER BY ").add(s.order[i]);
   if(s.limit)
     f.add(" LIMIT ").val(*s.limit);

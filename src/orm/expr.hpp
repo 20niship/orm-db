@@ -1,6 +1,7 @@
 // SQL 断片と型付き条件式。式は参照するテーブルの型を持つ。
 #pragma once
 #include <algorithm>
+#include <charconv>
 
 #include "orm/schema.hpp"
 
@@ -81,10 +82,84 @@ template <class T> struct Assign {
   Value value;
 };
 
+// select<Row>() の 1 項目。Out は値を受け取る Row のメンバ。
+template <std::meta::info Out, class R, class... T> struct As {
+  static constexpr std::meta::info out = Out;
+  using Result = R;
+  using Scope = Expr<T...>;
+  Frag f;
+  Frag ref() const { return f; }
+};
+
+// 集計式。R は結果の型。count 以外は対象の行がなければ NULL なので std::optional になる。
+template <class R, class... T> struct Agg {
+  using Result = R;
+  using Scope = Expr<T...>;
+  using V = typename unwrap_optional<R>::type;
+  Frag f;
+
+  Frag ref() const { return f; }
+  Expr<T...> cmp(const char* op, const V& v) const {
+    Expr<T...> e{f};
+    e.f.add(op).val(to_value(v));
+    return e;
+  }
+  Expr<T...> operator==(const V& v) const { return cmp(" = ", v); }
+  Expr<T...> operator!=(const V& v) const { return cmp(" <> ", v); }
+  Expr<T...> operator<(const V& v) const { return cmp(" < ", v); }
+  Expr<T...> operator<=(const V& v) const { return cmp(" <= ", v); }
+  Expr<T...> operator>(const V& v) const { return cmp(" > ", v); }
+  Expr<T...> operator>=(const V& v) const { return cmp(" >= ", v); }
+  Order<T...> asc() const { return {Frag(f).add(" ASC")}; }
+  Order<T...> desc() const { return {Frag(f).add(" DESC")}; }
+  template <std::meta::info Out> As<Out, R, T...> as() const { return {f}; }
+};
+
+namespace detail {
+// 整数や AVG の集計は、DB によって 10 進の文字列で返る。
+template <class R> R read_result(const Value& v) {
+  using V = typename unwrap_optional<R>::type;
+  if constexpr(std::same_as<V, std::int64_t> || std::same_as<V, double>) {
+    if(auto* s = std::get_if<std::string>(&v)) {
+      V out{};
+      const auto r = std::from_chars(s->data(), s->data() + s->size(), out);
+      if(r.ec != std::errc() || r.ptr != s->data() + s->size()) throw Error("aggregate result out of range");
+      return out;
+    }
+  }
+  return from_value<R>(v);
+}
+
+template <class V> inline constexpr bool is_decimal = false;
+template <int P, int S> inline constexpr bool is_decimal<Decimal<P, S>> = true;
+// 合計は元の桁数を超えうるので、Decimal は 18 桁にする。
+template <class V> struct Sum {
+  using type = std::conditional_t<std::floating_point<V>, double, std::int64_t>;
+};
+template <int P, int S> struct Sum<Decimal<P, S>> {
+  using type = Decimal<18, S>;
+};
+
+template <class V>
+concept Number = (std::integral<V> && !std::same_as<V, bool>) || std::floating_point<V>;
+// MIN / MAX が 3 DB で同じ順序になる型。
+template <class V>
+concept Ordered = Number<V> || is_decimal<V> || std::same_as<V, std::string> || std::same_as<V, std::chrono::sys_time<std::chrono::microseconds>> ||
+                  std::same_as<V, std::chrono::local_time<std::chrono::microseconds>> || std::same_as<V, std::chrono::year_month_day> || std::same_as<V, std::chrono::microseconds>;
+
+template <class R, class M> Agg<R, M> aggregate(const char* open, const Frag& column, const char* close = ")") {
+  Agg<R, M> a;
+  a.f.add(open).add(column).add(close);
+  return a;
+}
+} // namespace detail
+
 template <std::meta::info M> struct Col {
   using Model = [:std::meta::parent_of(M):];
   using Field = [:std::meta::type_of(M):];
   using V = typename unwrap_optional<Field>::type;
+  using Result = Field;
+  using Scope = Expr<Model>;
   static constexpr const char* name = column_name_of(M);
 
   static Frag ref() {
@@ -142,6 +217,7 @@ template <std::meta::info M> struct Col {
   Order<Model> asc() const { return {ref().add(" ASC")}; }
   Order<Model> desc() const { return {ref().add(" DESC")}; }
   Assign<Model> set(const Field& v) const { return {name, to_value(v)}; }
+  template <std::meta::info Out> As<Out, Field, Model> as() const { return {ref()}; }
 
 private:
   static std::string escape(std::string_view s) {
@@ -159,5 +235,34 @@ private:
   }
 };
 template <std::meta::info M> inline constexpr Col<M> col{};
+
+// ---- 集計 ----
+inline Agg<std::int64_t> count() {
+  Agg<std::int64_t> a;
+  a.f.add("COUNT(*)");
+  return a;
+}
+// NULL でない行を数える。left join の相手がない行は 0 になる。
+template <std::meta::info M> auto count(Col<M>) {
+  return detail::aggregate<std::int64_t, typename Col<M>::Model>("COUNT(", Col<M>::ref());
+}
+template <std::meta::info M> auto sum(Col<M>) {
+  using V = typename Col<M>::V;
+  static_assert(detail::Number<V> || detail::is_decimal<V>, "sum() needs a numeric or Decimal column");
+  return detail::aggregate<std::optional<typename detail::Sum<V>::type>, typename Col<M>::Model>("SUM(", Col<M>::ref());
+}
+template <std::meta::info M> auto avg(Col<M>) {
+  static_assert(detail::Number<typename Col<M>::V>, "avg() needs an integer or floating point column");
+  // 0e0 を足して浮動小数で平均する (整数のままだと MySQL は小数 4 桁に丸める)。
+  return detail::aggregate<std::optional<double>, typename Col<M>::Model>("AVG(", Col<M>::ref(), " + 0e0)");
+}
+template <std::meta::info M> auto min(Col<M>) {
+  static_assert(detail::Ordered<typename Col<M>::V>, "min() does not support this column type");
+  return detail::aggregate<std::optional<typename Col<M>::V>, typename Col<M>::Model>("MIN(", Col<M>::ref());
+}
+template <std::meta::info M> auto max(Col<M>) {
+  static_assert(detail::Ordered<typename Col<M>::V>, "max() does not support this column type");
+  return detail::aggregate<std::optional<typename Col<M>::V>, typename Col<M>::Model>("MAX(", Col<M>::ref());
+}
 
 } // namespace orm

@@ -8,10 +8,30 @@ namespace detail {
 struct QueryState {
   Frag joins;
   std::optional<Frag> where;
+  Frag group;
+  std::optional<Frag> having;
   std::vector<Frag> order;
   std::optional<std::int64_t> limit, offset;
-  bool all = false;
+  bool distinct = false, all = false;
 };
+
+// a AND b
+inline void and_also(std::optional<Frag>& a, const Frag& b) {
+  if(!a) {
+    a = b;
+    return;
+  }
+  Frag both;
+  both.add("(").add(*a).add(" AND ").add(b).add(")");
+  a = std::move(both);
+}
+
+template <class Row, class... A> consteval bool assigns_each_member_once() {
+  if(sizeof...(A) != members<Row>().size()) return false;
+  for(auto m : members<Row>())
+    if(((A::out == m) + ...) != 1) return false;
+  return true;
+}
 
 // SELECT list FROM table ...
 Frag select_sql(const char* table, const Frag& list, const QueryState& s, Dialect d);
@@ -22,19 +42,29 @@ template <class T, class... J> class Query {
   template <class U> static constexpr bool has = std::same_as<U, T> || (std::same_as<U, J> || ...);
   template <class... U> static consteval bool joined(std::type_identity<Expr<U...>>) { return (has<U> && ...); }
   template <class... U> static consteval bool joined(std::type_identity<Order<U...>>) { return (has<U> && ...); }
+  // Col, Agg, As が参照するテーブルが揃っているか。
+  template <class E> static consteval bool usable() { return joined(std::type_identity<typename E::Scope>{}); }
 
 public:
   explicit Query(Db& db, detail::QueryState state = {}) : db_(db), s_(std::move(state)) {}
 
   template <class... U> Query& where(const Expr<U...>& e) {
     static_assert(joined(std::type_identity<Expr<U...>>{}), "where() uses a table that is not joined");
-    if(s_.where) {
-      Frag both;
-      both.add("(").add(*s_.where).add(" AND ").add(e.f).add(")");
-      s_.where = std::move(both);
-    } else {
-      s_.where = e.f;
-    }
+    detail::and_also(s_.where, e.f);
+    return *this;
+  }
+  template <class... C> Query& group_by(C...) {
+    static_assert((usable<C>() && ...), "group_by() uses a table that is not joined");
+    ((s_.group.add(s_.group.parts.empty() ? "" : ", ").add(C::ref())), ...);
+    return *this;
+  }
+  template <class... U> Query& having(const Expr<U...>& e) {
+    static_assert(joined(std::type_identity<Expr<U...>>{}), "having() uses a table that is not joined");
+    detail::and_also(s_.having, e.f);
+    return *this;
+  }
+  Query& distinct() {
+    s_.distinct = true;
     return *this;
   }
   // references() を持つメンバで join する。参照元と参照先の片方がクエリにあり、もう片方を足す。
@@ -63,6 +93,29 @@ public:
   std::vector<T> all();
   std::optional<T> first();
   std::int64_t count();
+  // Row の全メンバに col<...>.as<^^Row::m>() か集計の .as<^^Row::m>() を 1 つずつ割り当てる。
+  template <class Row, class... A> std::vector<Row> select(const A&... items) {
+    static_assert((usable<A>() && ...), "select() uses a table that is not joined");
+    static_assert(detail::assigns_each_member_once<Row, A...>(), "select<Row>() must assign each member of Row exactly once");
+    static_assert((fits<Row, A>() && ...), "select<Row>() member type does not match the expression (use std::optional for nullable results)");
+    Frag list;
+    bool first = true;
+    ((list.add(first ? "" : ", ").add(items.ref()), first = false), ...);
+    std::vector<Row> out;
+    for(auto& r : db_.run(detail::select_sql(table_name<T>, list, s_, db_.dialect())).rows) {
+      Row& row = out.emplace_back();
+      std::size_t i = 0;
+      ((row.[:A::out:] = detail::read_result<typename A::Result>(r.at(i++))), ...);
+    }
+    return out;
+  }
+  // 1 つの列か集計だけを読む。
+  template <class E> std::vector<typename E::Result> select_column(const E& e) {
+    static_assert(usable<E>(), "select_column() uses a table that is not joined");
+    std::vector<typename E::Result> out;
+    for(auto& r : db_.run(detail::select_sql(table_name<T>, e.ref(), s_, db_.dialect())).rows) out.push_back(detail::read_result<typename E::Result>(r.at(0)));
+    return out;
+  }
   template <class... A> std::int64_t update(const A&... assigns);
   std::int64_t remove();
 
@@ -70,6 +123,15 @@ private:
   static std::int64_t non_negative(std::int64_t n) {
     if(n < 0) throw Error("limit/offset must not be negative");
     return n;
+  }
+  // 式の値が NULL になりうるなら std::optional で受ける。そうでないメンバを optional にするのはよい。
+  template <class Row, class A> static consteval bool fits() {
+    if constexpr(std::meta::parent_of(A::out) != ^^Row) {
+      return false;
+    } else {
+      using F = [:std::meta::type_of(A::out):];
+      return std::same_as<F, typename A::Result> || std::same_as<F, std::optional<typename A::Result>>;
+    }
   }
   template <std::meta::info Fk> auto join(const char* kind) const {
     static_assert(find_attr(Fk, Attr::references).has_value(), "join needs a member with references()");
@@ -90,6 +152,7 @@ private:
     if(!s_.where && !s_.all) throw Error("update/remove without where(); call all_rows() if intended");
     // order_by/limit を無視して全件書き換えるのを防ぐ。
     if(s_.limit || s_.offset || !s_.order.empty()) throw Error("update/remove does not support order_by/limit/offset");
+    if(!s_.group.parts.empty() || s_.having || s_.distinct) throw Error("update/remove does not support group_by/having/distinct");
   }
   Db& db_;
   detail::QueryState s_;
@@ -112,8 +175,21 @@ template <class T, class... J> std::optional<T> Query<T, J...>::first() {
 
 template <class T, class... J> std::int64_t Query<T, J...>::count() {
   Frag f;
-  f.add("SELECT COUNT(*) FROM ").id(table_name<T>).add(s_.joins);
-  add_where(f);
+  if(s_.distinct || s_.having || !s_.group.parts.empty()) { // まとめた後の行を数える
+    detail::QueryState s = s_;
+    s.order.clear();
+    s.limit.reset();
+    s.offset.reset();
+    Frag list;
+    if(s.distinct)
+      list = detail::column_list<T>();
+    else
+      list.add("1");
+    f.add("SELECT COUNT(*) FROM (").add(detail::select_sql(table_name<T>, list, s, db_.dialect())).add(") AS orm_count");
+  } else {
+    f.add("SELECT COUNT(*) FROM ").id(table_name<T>).add(s_.joins);
+    add_where(f);
+  }
   return from_value<std::int64_t>(db_.run(f).rows.at(0).at(0));
 }
 

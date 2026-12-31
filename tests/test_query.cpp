@@ -20,6 +20,24 @@ struct Article {
   std::string title;
   int likes;
 };
+struct Ranking {
+  std::int64_t author_id;
+  std::int64_t articles;
+  std::optional<std::int64_t> likes;
+  std::optional<double> average;
+  std::optional<std::string> last_title;
+};
+struct Wallet {
+  [[= orm::primary_key]] std::int64_t id;
+  orm::Decimal<12, 2> amount;
+  double ratio;
+  std::chrono::year_month_day day;
+};
+struct Totals {
+  std::optional<orm::Decimal<18, 2>> amount;
+  std::optional<double> ratio;
+  std::optional<std::chrono::year_month_day> first_day;
+};
 
 void reset(orm::Db& db, const std::string& label) {
   test::drop_tables(db, {"Article", "Author", "_orm_migrations"});
@@ -161,6 +179,84 @@ TEST_CASE("join した別テーブルの列で絞り込み、並べる") {
       members.where(col<^^Author::role> == Role::member);
       CHECK(members.inner_join<^^Article::author_id>().all().size() == 1);
       CHECK(members.all().size() == 2);
+    }
+  }
+}
+
+TEST_CASE("group by と集計で射影する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(Author{0, "a@example.com", "a", Role::member});
+      const auto b = db.insert(Author{0, "b@example.com", "b", Role::member});
+      const auto c = db.insert(Author{0, "c@example.com", "c", Role::member});
+      db.insert_many(std::vector<Article>{{0, a.id, "x", 1}, {0, a.id, "y", 2}, {0, b.id, "z", 5}});
+
+      const auto ranked = [&] {
+        auto q = db.from<Author>().left_join<^^Article::author_id>();
+        q.where(col<^^Author::role> == Role::member).group_by(col<^^Author::id>);
+        return q;
+      };
+      const auto select = [](auto q) {
+        return q.template select<Ranking>(col<^^Author::id>.as<^^Ranking::author_id>(), orm::count(col<^^Article::id>).as<^^Ranking::articles>(),
+                                          orm::sum(col<^^Article::likes>).as<^^Ranking::likes>(), orm::avg(col<^^Article::likes>).as<^^Ranking::average>(),
+                                          orm::max(col<^^Article::title>).as<^^Ranking::last_title>());
+      };
+      const auto all = select(ranked().order_by(col<^^Author::id>.asc()));
+      REQUIRE(all.size() == 3);
+      CHECK(all[0].articles == 2);
+      CHECK(all[0].likes == 3);
+      CHECK(all[0].average == 1.5);
+      CHECK(all[0].last_title == "y");
+      // 空の group の合計は NULL。
+      CHECK(all[2].author_id == c.id);
+      CHECK(all[2].articles == 0);
+      CHECK_FALSE(all[2].likes.has_value());
+      CHECK_FALSE(all[2].average.has_value());
+      CHECK_FALSE(all[2].last_title.has_value());
+
+      auto having = ranked().having(orm::count(col<^^Article::id>) > 0).order_by(orm::sum(col<^^Article::likes>).desc());
+      const auto top = select(having);
+      REQUIRE(top.size() == 2);
+      CHECK(top[0].author_id == b.id);
+      CHECK(having.count() == 2);
+      CHECK(having.all().size() == 2);
+      CHECK(ranked().having(orm::sum(col<^^Article::likes>) > 3 && orm::avg(col<^^Article::likes>) > 4.5).count() == 1);
+
+      CHECK(db.from<Author>().select_column(orm::count()) == std::vector<std::int64_t>{3});
+      CHECK(db.from<Article>().where(col<^^Article::id> < 0).select_column(orm::sum(col<^^Article::likes>)).at(0) == std::nullopt);
+      CHECK(db.from<Author>().distinct().select_column(col<^^Author::role>) == std::vector{Role::member});
+      auto writers = db.from<Author>().inner_join<^^Article::author_id>().distinct();
+      CHECK(writers.all().size() == 2);
+      CHECK(writers.count() == 2);
+      CHECK_THROWS_AS(db.from<Author>().distinct().all_rows().remove(), orm::Error);
+    }
+  }
+}
+
+TEST_CASE("Decimal、浮動小数、日付の集計") {
+  using namespace std::chrono;
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::drop_tables(db, {"Wallet", "_orm_migrations"});
+      const auto dir = test::temp(std::string("wallet_") + backend.name);
+      orm::migrate::generate(dir, "init", orm::schema_of<Wallet>(), db.dialect());
+      orm::migrate::apply(db, dir);
+      std::filesystem::remove_all(dir);
+      using Money = orm::Decimal<12, 2>;
+      // 合計は列の桁数 (12) を超える。
+      db.insert_many(std::vector<Wallet>{{1, Money::parse("9999999999.99"), 0.5, 2024y / 2 / 29}, {2, Money::parse("9999999999.99"), 0.25, 1969y / 7 / 20}});
+      const auto t =
+        db.from<Wallet>()
+          .select<Totals>(orm::sum(col<^^Wallet::amount>).as<^^Totals::amount>(), orm::sum(col<^^Wallet::ratio>).as<^^Totals::ratio>(), orm::min(col<^^Wallet::day>).as<^^Totals::first_day>())
+          .at(0);
+      CHECK(t.amount == orm::Decimal<18, 2>::parse("19999999999.98"));
+      CHECK(t.ratio == 0.75);
+      CHECK(t.first_day == 1969y / 7 / 20);
+      CHECK(db.from<Wallet>().select_column(orm::max(col<^^Wallet::amount>)).at(0) == Money::parse("9999999999.99"));
+      CHECK(db.from<Wallet>().group_by(col<^^Wallet::id>).having(orm::sum(col<^^Wallet::amount>) > orm::Decimal<18, 2>::parse("1.00")).count() == 2);
     }
   }
 }
