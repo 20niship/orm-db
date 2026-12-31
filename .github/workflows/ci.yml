@@ -90,8 +90,10 @@ jobs:
           cd "$RUNNER_TEMP/pg-certs"
           psql -h postgres -U orm -d orm_test -v ON_ERROR_STOP=1 \
             -v cert="$(cat server.pem)" -v key="$(cat server.key)" <<'SQL'
-          SELECT lo_export(lo_from_bytea(0, convert_to(:'cert', 'UTF8')), '/tmp/server.pem');
-          SELECT lo_export(lo_from_bytea(0, convert_to(:'key', 'UTF8')), '/tmp/server.key');
+          SELECT lo_from_bytea(0, convert_to(:'cert', 'UTF8')) AS oid \gset
+          SELECT lo_export(:oid, '/tmp/server.pem');
+          SELECT lo_from_bytea(0, convert_to(:'key', 'UTF8')) AS oid \gset
+          SELECT lo_export(:oid, '/tmp/server.key');
           COPY (SELECT 1) TO PROGRAM 'chmod 600 /tmp/server.key';
           ALTER SYSTEM SET ssl_cert_file = '/tmp/server.pem';
           ALTER SYSTEM SET ssl_key_file = '/tmp/server.key';
