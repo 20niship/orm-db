@@ -118,7 +118,8 @@ std::vector<std::string> apply(Db& db, const std::filesystem::path& dir) {
   std::vector<std::string> done;
   for(auto& path : local) {
     const std::string name = path.filename().string();
-    const std::string sql = read(path / "up.sql");
+    std::string sql = read(path / "up.sql");
+    std::erase(sql, '\r'); // 改行が CRLF に変換された checkout でも同じに扱う (checksum も CR を無視する)。
     const std::string sum = checksum(sql);
     const std::string header = std::string("-- dialect: ") + dialect_name(d);
     if(!sql.starts_with(header + "\n")) throw Error(name + " was generated for another database");

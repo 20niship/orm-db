@@ -1,13 +1,9 @@
 // C++26 reflection + annotation で構造体からスキーマを作る。
 #pragma once
-#include <concepts>
 #include <cstring>
-#include <limits>
 #include <meta>
-#include <optional>
-#include <type_traits>
 
-#include "orm/core.hpp"
+#include "orm/codec.hpp"
 
 namespace orm {
 
@@ -15,10 +11,10 @@ enum class OnDelete { no_action, cascade, set_null, restrict_ };
 
 // すべての annotation は 1 つの型にまとめる (取り出し側が単純になる)。
 struct Attr {
-  enum Kind { primary_key, auto_increment, unique, index, max_length, default_sql, references, renamed_from, table };
+  enum Kind { primary_key, auto_increment, unique, index, max_length, default_sql, references, renamed_from, table, column, composite_index, composite_unique };
   Kind kind;
   int number = 0;
-  char text[64] = {};
+  char text[128] = {};
   std::meta::info target = {};
   OnDelete on_delete = OnDelete::no_action;
 };
@@ -27,7 +23,7 @@ namespace detail {
 consteval Attr with_text(Attr::Kind kind, const char* s) {
   Attr a{kind};
   for(int i = 0; s[i]; ++i) {
-    if(i >= 63) throw "annotation text is too long (max 63)";
+    if(i >= 127) throw "annotation text is too long (max 127)";
     a.text[i] = s[i];
   }
   return a;
@@ -54,66 +50,16 @@ consteval Attr renamed_from(const char* s) {
 consteval Attr table(const char* s) {
   return detail::with_text(Attr::table, s);
 }
-
-template <class T> struct unwrap_optional {
-  using type = T;
-  static constexpr bool nullable = false;
-};
-template <class T> struct unwrap_optional<std::optional<T>> {
-  using type = T;
-  static constexpr bool nullable = true;
-};
-
-enum class Type { boolean, int32, int64, real, text, blob };
-
-template <class F> consteval Type type_of_field() {
-  using V = typename unwrap_optional<F>::type;
-  if constexpr(std::same_as<V, bool>)
-    return Type::boolean;
-  else if constexpr(std::signed_integral<V> && sizeof(V) <= 4)
-    return Type::int32;
-  else if constexpr(std::signed_integral<V>)
-    return Type::int64;
-  else if constexpr(std::floating_point<V>)
-    return Type::real;
-  else if constexpr(std::same_as<V, std::string>)
-    return Type::text;
-  else if constexpr(std::same_as<V, Blob>)
-    return Type::blob;
-  else
-    static_assert(false, "unsupported column type (unsigned integers are not supported)");
+// DB の列名。C++ の名前にできない列に使う。
+consteval Attr column(const char* s) {
+  return detail::with_text(Attr::column, s);
 }
-
-template <class F> Value to_value(const F& v) {
-  if constexpr(unwrap_optional<F>::nullable) {
-    if(!v) return std::monostate{};
-    return to_value(*v);
-  } else if constexpr(std::integral<F>) {
-    return static_cast<std::int64_t>(v);
-  } else if constexpr(std::floating_point<F>) {
-    return static_cast<double>(v);
-  } else {
-    return Value(v);
-  }
+// struct に付ける複合 index / unique。"a,b" のように DB の列名をカンマで区切る (空白は入れない)。
+consteval Attr composite_index(const char* columns) {
+  return detail::with_text(Attr::composite_index, columns);
 }
-
-template <class F> F from_value(const Value& v) {
-  if constexpr(unwrap_optional<F>::nullable) {
-    if(std::holds_alternative<std::monostate>(v)) return std::nullopt;
-    return from_value<typename unwrap_optional<F>::type>(v);
-  } else if constexpr(std::integral<F>) {
-    if(auto* i = std::get_if<std::int64_t>(&v)) {
-      if constexpr(!std::same_as<F, bool>)
-        if(*i < std::numeric_limits<F>::min() || *i > std::numeric_limits<F>::max()) throw Error("integer column out of range");
-      return static_cast<F>(*i);
-    }
-  } else if constexpr(std::floating_point<F>) {
-    if(auto* d = std::get_if<double>(&v)) return static_cast<F>(*d);
-    if(auto* i = std::get_if<std::int64_t>(&v)) return static_cast<F>(*i);
-  } else {
-    if(auto* p = std::get_if<F>(&v)) return *p;
-  }
-  if constexpr(!unwrap_optional<F>::nullable) throw Error("column type mismatch (or unexpected NULL)");
+consteval Attr composite_unique(const char* columns) {
+  return detail::with_text(Attr::composite_unique, columns);
 }
 
 template <class T> consteval auto members() {
@@ -133,6 +79,7 @@ consteval const char* table_name_of(std::meta::info type) {
   return std::define_static_string(std::meta::identifier_of(type));
 }
 consteval const char* column_name_of(std::meta::info member) {
+  if(auto a = find_attr(member, Attr::column)) return std::define_static_string(std::string_view(a->text));
   return std::define_static_string(std::meta::identifier_of(member));
 }
 
@@ -147,11 +94,20 @@ struct Column {
   int max_len = 0;
   std::string def, ref_table, ref_column, renamed_from;
   OnDelete on_delete = OnDelete::no_action;
+  int precision = 0, scale = 0;      // Decimal
+  std::vector<std::string> values{}; // enum の列挙子の名前
+  bool composite = false;            // 複合 index の列 (diff が設定する。保存しない)
+};
+struct IndexDef {
+  std::vector<std::string> columns;
+  bool unique = false;
+  bool operator==(const IndexDef&) const = default;
 };
 struct Table {
   std::string name;
   std::vector<Column> columns;
   std::string renamed_from;
+  std::vector<IndexDef> indexes{}; // 複合 index / unique
 
   const Column* find(std::string_view n) const {
     for(auto& c : columns)
@@ -192,6 +148,30 @@ consteval const char* renamed_of(std::meta::info type) {
   auto a = find_attr(type, Attr::renamed_from);
   return std::define_static_string(a ? std::string_view(a->text) : std::string_view());
 }
+struct StaticIndex {
+  const char* columns; // カンマ区切り
+  bool unique;
+};
+template <class T> consteval auto composite_indexes() {
+  std::vector<StaticIndex> out;
+  for(auto annotation : std::meta::annotations_of_with_type(^^T, ^^Attr)) {
+    const Attr a = std::meta::extract<Attr>(annotation);
+    if(a.kind != Attr::composite_index && a.kind != Attr::composite_unique) continue;
+    // 列名の打ち間違いはコンパイルエラーにする。
+    std::string_view rest = a.text;
+    while(true) {
+      const auto comma = rest.find(',');
+      const auto name = rest.substr(0, comma);
+      bool found = false;
+      for(auto m : members<T>()) found = found || name == column_name_of(m);
+      if(!found) throw "composite_index / composite_unique names an unknown column";
+      if(comma == rest.npos) break;
+      rest.remove_prefix(comma + 1);
+    }
+    out.push_back({std::define_static_string(std::string_view(a.text)), a.kind == Attr::composite_unique});
+  }
+  return std::define_static_array(out);
+}
 } // namespace detail
 
 template <class T> Table table_of() {
@@ -202,7 +182,22 @@ template <class T> Table table_of() {
     static constexpr auto c = detail::describe(m);
     using F = [:std::meta::type_of(m):];
     static_assert(!c.auto_inc || (c.pk && std::signed_integral<F>), "auto_increment needs an integer primary_key");
-    t.columns.push_back({c.name, type_of_field<F>(), unwrap_optional<F>::nullable, c.pk, c.auto_inc, c.unique, c.index, c.max_len, c.def, c.ref_table, c.ref_column, c.renamed_from, c.on_delete});
+    Column col{c.name, type_of_field<F>(), unwrap_optional<F>::nullable, c.pk, c.auto_inc, c.unique, c.index, c.max_len, c.def, c.ref_table, c.ref_column, c.renamed_from, c.on_delete};
+    using C = Codec<typename unwrap_optional<F>::type>;
+    if constexpr(requires { C::values(); }) col.values = C::values();
+    if constexpr(requires { C::precision; }) col.precision = C::precision, col.scale = C::scale;
+    t.columns.push_back(std::move(col));
+  }
+  static constexpr auto composites = detail::composite_indexes<T>();
+  for(const auto& index : composites) {
+    IndexDef def{{}, index.unique};
+    std::string_view rest = index.columns;
+    for(auto comma = rest.find(','); comma != rest.npos; comma = rest.find(',')) {
+      def.columns.emplace_back(rest.substr(0, comma));
+      rest.remove_prefix(comma + 1);
+    }
+    def.columns.emplace_back(rest);
+    t.indexes.push_back(std::move(def));
   }
   return t;
 }

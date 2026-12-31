@@ -20,12 +20,23 @@ struct Gen {
       case Type::int64: return sq ? "INTEGER" : "BIGINT";
       case Type::real: return sq ? "REAL" : pg ? "DOUBLE PRECISION" : "DOUBLE";
       case Type::blob: return pg ? "BYTEA" : sq ? "BLOB" : "LONGBLOB";
+      case Type::timestamptz: return sq ? "TEXT" : pg ? "TIMESTAMPTZ" : "DATETIME(6)";
+      case Type::timestamp: return sq ? "TEXT" : pg ? "TIMESTAMP" : "DATETIME(6)";
+      case Type::date: return sq ? "TEXT" : "DATE";
+      case Type::time: return sq ? "TEXT" : pg ? "TIME" : "TIME(6)";
+      case Type::enumeration: // MySQL の比較は大文字小文字を区別しないので、他の DB に合わせて binary にする。
+        return d == Dialect::mysql ? "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : "TEXT";
+      case Type::decimal:
+        if(sq) return "INTEGER"; // 10^scale 倍の整数
+        return std::format("{}({}, {})", pg ? "NUMERIC" : "DECIMAL", c.precision, c.scale);
+      case Type::uuid: return sq ? "TEXT" : pg ? "UUID" : "CHAR(36)";
+      case Type::json: return sq ? "TEXT" : pg ? "JSONB" : "JSON";
       case Type::text: break;
     }
     if(c.max_len) return std::format("VARCHAR({})", c.max_len);
     if(d != Dialect::mysql) return "TEXT";
     // MySQL は TEXT に index/DEFAULT を付けられない。
-    const bool keyed = c.pk || c.unique || c.index || !c.ref_table.empty() || !c.def.empty();
+    const bool keyed = c.pk || c.unique || c.index || c.composite || !c.ref_table.empty() || !c.def.empty();
     return keyed ? "VARCHAR(255)" : "LONGTEXT";
   }
 
@@ -49,9 +60,32 @@ struct Gen {
   }
   static std::string fk_name(const std::string& table, const Column& c) { return "fk_" + table + "_" + c.name; }
 
+  // MySQL は長い名前を拒否する。DDL は rollback できないので、生成の時点で止める。
+  void check_name_length(const std::string& name) const {
+    const auto chars = std::ranges::count_if(name, [](char c) { return (c & 0xC0) != 0x80; });
+    if(d == Dialect::mysql && chars > 64) throw Error("identifier is longer than 64 characters (MySQL): " + name);
+  }
+
   std::string fk(const std::string& table, const Column& c) const {
     return std::format("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}", q(fk_name(table, c)), q(c.name), q(c.ref_table), q(c.ref_column), action(c.on_delete));
   }
+
+  static std::string check_name(const std::string& table, const Column& c) { return "ck_" + table + "_" + c.name; }
+
+  // 列の CHECK の条件式。不要なら空。
+  std::string check_expr(const Column& c) const {
+    // PostgreSQL と MySQL は型が JSON を検証する。古い SQLite は json_valid(NULL) が 0 になる。
+    if(c.type == Type::json && d == Dialect::sqlite) return q(c.name) + " IS NULL OR json_valid(" + q(c.name) + ")";
+    if(c.type != Type::enumeration) return {};
+    std::string s = q(c.name) + " IN (";
+    for(std::size_t i = 0; i < c.values.size(); ++i) {
+      s += i ? ", '" : "'";
+      for(char ch : c.values[i]) s += ch == '\'' ? "''" : std::string(1, ch);
+      s += '\'';
+    }
+    return s + ")";
+  }
+  std::string check(const std::string& table, const Column& c) const { return std::format("CONSTRAINT {} CHECK ({})", q(check_name(table, c)), check_expr(c)); }
 
   std::string create_table(const Table& t, const std::string& as) const {
     std::vector<std::string> defs, pk;
@@ -67,6 +101,8 @@ struct Gen {
     }
     for(auto& c : t.columns)
       if(!c.ref_table.empty()) defs.push_back(fk(t.name, c));
+    for(auto& c : t.columns)
+      if(!check_expr(c).empty()) defs.push_back(check(t.name, c));
     std::string s = "CREATE TABLE " + q(as) + " (\n";
     for(std::size_t i = 0; i < defs.size(); ++i) s += (i ? ",\n  " : "  ") + defs[i];
     return s + "\n)";
@@ -74,7 +110,8 @@ struct Gen {
 };
 
 struct Index {
-  std::string table, column;
+  std::string table;
+  std::vector<std::string> columns;
   bool unique;
   bool operator==(const Index&) const = default;
 };
@@ -86,11 +123,20 @@ struct Fk {
 
 std::map<std::string, Index> indexes(const Schema& s) {
   std::map<std::string, Index> out;
-  for(auto& t : s)
+  auto add = [&](const std::string& table, const std::vector<std::string>& columns, bool unique) {
+    std::string name = (unique ? "uq_" : "ix_") + table;
+    for(auto& c : columns) name += "_" + c;
+    const Index index{table, columns, unique};
+    // 列名の "_" のつなぎ方で、別の index が同じ名前になることがある。
+    if(const auto [it, added] = out.emplace(name, index); !added && it->second != index) throw Error("index names collide: " + name);
+  };
+  for(auto& t : s) {
     for(auto& c : t.columns) {
-      if(c.unique) out["uq_" + t.name + "_" + c.name] = {t.name, c.name, true};
-      if(c.index) out["ix_" + t.name + "_" + c.name] = {t.name, c.name, false};
+      if(c.unique) add(t.name, {c.name}, true);
+      if(c.index) add(t.name, {c.name}, false);
     }
+    for(auto& i : t.indexes) add(t.name, i.columns, i.unique);
+  }
   return out;
 }
 std::map<std::string, Fk> foreign_keys(const Schema& s) {
@@ -98,6 +144,15 @@ std::map<std::string, Fk> foreign_keys(const Schema& s) {
   for(auto& t : s)
     for(auto& c : t.columns)
       if(!c.ref_table.empty()) out[Gen::fk_name(t.name, c)] = {t.name, c.name, c.ref_table, c.ref_column, c.on_delete};
+  return out;
+}
+
+// 制約名 -> (テーブル名, 条件式)
+std::map<std::string, std::pair<std::string, std::string>> checks(const Gen& g, const Schema& s) {
+  std::map<std::string, std::pair<std::string, std::string>> out;
+  for(auto& t : s)
+    for(auto& c : t.columns)
+      if(auto e = g.check_expr(c); !e.empty()) out[Gen::check_name(t.name, c)] = {t.name, e};
   return out;
 }
 
@@ -126,8 +181,15 @@ std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
 
 } // namespace
 
-Plan diff(Schema old, const Schema& now, Dialect d) {
+Plan diff(Schema old, const Schema& target, Dialect d) {
   const Gen g{d};
+  Schema now = target;
+  for(auto* schema : {&old, &now})
+    for(auto& t : *schema)
+      for(auto& i : t.indexes)
+        for(auto& name : i.columns)
+          for(auto& c : t.columns)
+            if(c.name == name) c.composite = true;
   Plan plan;
   auto& out = plan.statements;
   const bool sqlite = d == Dialect::sqlite, mysql = d == Dialect::mysql;
@@ -135,6 +197,18 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
   // 名前は rename 前に確定させる (DB 上の index/制約名は rename しても変わらない)。
   auto old_ix = indexes(old);
   auto old_fk = foreign_keys(old);
+  const auto old_ck = checks(g, old);
+  const auto new_ck = checks(g, now);
+  // MySQL は CHECK のある列を rename できないので、変わる CHECK は rename より先に外す。
+  // SQLite は ALTER できないので、テーブルを作り直す (下の列の比較で判定する)。
+  if(!sqlite)
+    for(auto& [name, ck] : old_ck) {
+      const auto it = new_ck.find(name);
+      if(it != new_ck.end() && it->second == ck) continue;
+      // 削除するテーブルは制約ごと消える。
+      const bool kept = std::ranges::any_of(now, [&](const Table& t) { return t.name == ck.first || t.renamed_from == ck.first; });
+      if(kept) out.push_back("ALTER TABLE " + g.q(ck.first) + " DROP CONSTRAINT " + g.q(name));
+    }
 
   for(auto& t : now) {
     if(t.renamed_from.empty() || find(old, t.name)) continue;
@@ -165,7 +239,7 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
             for(auto& xc : x.columns)
               if(xc.ref_table == t.name && xc.ref_column == oc.name) xc.ref_column = c.name;
           for(auto& [_, i] : old_ix)
-            if(i.table == t.name && i.column == oc.name) i.column = c.name;
+            if(i.table == t.name) std::ranges::replace(i.columns, oc.name, c.name);
           for(auto& [_, f] : old_fk) {
             if(f.table == t.name && f.column == oc.name) f.column = c.name;
             if(f.ref_table == t.name && f.ref_column == oc.name) f.ref_column = c.name;
@@ -178,6 +252,9 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
 
   const auto new_ix = indexes(now);
   const auto new_fk = foreign_keys(now);
+  for(auto& [name, i] : new_ix) g.check_name_length(name);
+  for(auto& [name, f] : new_fk) g.check_name_length(name);
+  for(auto& [name, ck] : new_ck) g.check_name_length(name);
   std::set<std::string> rebuild; // SQLite は列定義や FK を ALTER できないので作り直す
 
   std::vector<std::string> add_cols, alters, drop_cols;
@@ -194,13 +271,26 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
       if(!oc) {
         if(c.pk) throw Error("changing a primary key is not supported: " + t.name);
         if(!c.nullable && c.def.empty()) throw Error("new NOT NULL column needs default_sql or std::optional: " + t.name + "." + c.name);
-        if(sqlite && !c.ref_table.empty()) rebuild.insert(t.name);
+        // SQLite は定数でない DEFAULT を持つ列を ADD COLUMN できない。
+        const bool computed = c.def.starts_with("(") || std::ranges::starts_with(c.def, std::string_view("CURRENT_"), [](char a, char b) { return std::toupper(static_cast<unsigned char>(a)) == b; });
+        if(sqlite && (computed || !c.ref_table.empty() || !g.check_expr(c).empty())) rebuild.insert(t.name);
         add_cols.push_back(alter + "ADD COLUMN " + g.column(c, false));
         continue;
       }
       if(oc->pk != c.pk || oc->auto_inc != c.auto_inc) throw Error("changing a primary key is not supported: " + t.name);
+      // SQLite の Decimal は 10^scale 倍の整数なので、型や scale を変えると値の意味が変わる。
+      if(sqlite && (oc->type == Type::decimal || c.type == Type::decimal) && (oc->type != c.type || oc->scale != c.scale))
+        throw Error("changing a Decimal type or scale is not supported on SQLite: " + t.name + "." + c.name);
       const bool type_changed = g.type(*oc) != g.type(c);
       const bool null_changed = oc->nullable != c.nullable, def_changed = oc->def != c.def;
+      // oc の名前は rename 済みなので、条件式は中身だけが比べられる。
+      const bool check_changed = g.check_expr(*oc) != g.check_expr(c);
+      if(check_changed) {
+        // 値が増えるだけなら既存の行は必ず通る。
+        const bool widened = oc->type == Type::enumeration && std::ranges::all_of(oc->values, [&](auto& v) { return std::ranges::contains(c.values, v); });
+        if(!g.check_expr(c).empty() && !widened) plan.destructive.push_back("add or narrow CHECK on " + t.name + "." + c.name);
+        if(sqlite) rebuild.insert(t.name);
+      }
       if(!type_changed && !null_changed && !def_changed) continue;
       if(type_changed) plan.destructive.push_back("change type of " + t.name + "." + c.name);
       if(null_changed && !c.nullable) plan.destructive.push_back("set NOT NULL on " + t.name + "." + c.name);
@@ -210,7 +300,8 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
         alters.push_back(alter + "MODIFY COLUMN " + g.column(c, false));
       } else {
         const std::string col = alter + "ALTER COLUMN " + g.q(c.name) + " ";
-        if(type_changed) alters.push_back(col + "TYPE " + g.type(c));
+        // text への変更以外は明示の cast が要る (text への cast は長さ超過を黙って切り詰めるので付けない)。
+        if(type_changed) alters.push_back(col + "TYPE " + g.type(c) + (c.type == Type::text ? "" : " USING " + g.q(c.name) + "::" + g.type(c)));
         if(null_changed) alters.push_back(col + (c.nullable ? "DROP NOT NULL" : "SET NOT NULL"));
         if(def_changed) alters.push_back(col + (c.def.empty() ? "DROP DEFAULT" : "SET DEFAULT " + c.def));
       }
@@ -219,7 +310,7 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
       if(t.find(oc.name)) continue;
       if(oc.pk) throw Error("changing a primary key is not supported: " + t.name);
       plan.destructive.push_back("drop column " + t.name + "." + oc.name);
-      if(sqlite && !oc.ref_table.empty()) rebuild.insert(t.name);
+      if(sqlite && (!oc.ref_table.empty() || !g.check_expr(oc).empty())) rebuild.insert(t.name);
       drop_cols.push_back(alter + "DROP COLUMN " + g.q(oc.name));
     }
   }
@@ -247,22 +338,62 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
     else
       add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
   }
+  std::set<std::string> readded;
   for(auto& [name, i] : old_ix) {
     if(!find(now, i.table) || rebuild.contains(i.table) || has_same(new_ix, name, i)) continue;
+    // FK が使っている index は削除できないので、FK を付け直す。MySQL は FK の列で始まる index、
+    // PostgreSQL と MySQL は参照先の unique index が該当する。
+    if(!sqlite)
+      for(auto& [fk, f] : old_fk) {
+        const bool child = mysql && f.table == i.table && f.column == i.columns.front();
+        const bool parent = i.unique && i.columns.size() == 1 && f.ref_table == i.table && f.ref_column == i.columns.front();
+        if(!(child || parent) || !has_same(new_fk, fk, f) || !readded.insert(fk).second) continue;
+        out.push_back("ALTER TABLE " + g.q(f.table) + (mysql ? " DROP FOREIGN KEY " : " DROP CONSTRAINT ") + g.q(fk));
+        add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
+      }
     out.push_back("DROP INDEX " + g.q(name) + (mysql ? " ON " + g.q(i.table) : ""));
   }
 
-  for(auto* t : sorted(created)) out.push_back(g.create_table(*t, t->name));
   auto keep = [&](std::vector<std::string>& v) {
     for(auto& s : v) {
       const bool rebuilt = std::ranges::any_of(rebuild, [&](auto& t) { return s.starts_with("ALTER TABLE " + g.q(t) + " "); });
       if(!rebuilt) out.push_back(std::move(s));
     }
   };
+  // FK の参照先になる unique index は、FK より先に作る。
+  auto create_index = [&](const std::string& name, const Index& i) {
+    std::string columns;
+    for(auto& c : i.columns) columns += (columns.empty() ? "" : ", ") + g.q(c);
+    out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + columns + ")");
+  };
   keep(add_cols);
   keep(alters);
+  for(auto& [name, i] : new_ix)
+    if(find(old, i.table) && !rebuild.contains(i.table) && !has_same(old_ix, name, i)) create_index(name, i);
+  for(auto* t : sorted(created)) {
+    // 自テーブルの unique 列への FK は、index を作った後で追加する (SQLite は CREATE TABLE に含める)。
+    Table table = *t;
+    std::vector<std::string> self_fks;
+    for(auto& c : table.columns) {
+      if(sqlite || c.ref_table != table.name || table.find(c.ref_column)->pk) continue;
+      self_fks.push_back("ALTER TABLE " + g.q(table.name) + " ADD " + g.fk(table.name, c));
+      c.ref_table.clear();
+      c.composite = true; // MySQL の列の型を index を付けられるもののままにする
+    }
+    out.push_back(g.create_table(table, table.name));
+    for(auto& [name, i] : new_ix)
+      if(i.table == table.name) create_index(name, i);
+    std::ranges::move(self_fks, std::back_inserter(out));
+  }
   keep(add_fks);
   keep(drop_cols);
+  // 列の追加と型変更の後で CHECK を付ける。新規テーブルは CREATE TABLE に含めている。
+  if(!sqlite)
+    for(auto& [name, ck] : new_ck) {
+      const auto it = old_ck.find(name);
+      if((it != old_ck.end() && it->second == ck) || !find(old, ck.first)) continue;
+      out.push_back("ALTER TABLE " + g.q(ck.first) + " ADD CONSTRAINT " + g.q(name) + " CHECK (" + ck.second + ")");
+    }
 
   for(auto& name : rebuild) {
     const Table& t = *find(now, name);
@@ -273,6 +404,16 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
       if(o.find(c.name)) cols += (cols.empty() ? "" : ", ") + g.q(c.name);
     out.push_back(g.create_table(t, tmp));
     out.push_back("INSERT INTO " + g.q(tmp) + " (" + cols + ") SELECT " + cols + " FROM " + g.q(name));
+    // AUTOINCREMENT の採番位置を引き継ぐ。引き継がないと削除した行の id が再利用される。
+    if(std::ranges::any_of(t.columns, &Column::auto_inc)) {
+      const auto literal = [](const std::string& s) {
+        std::string r = "'";
+        for(char c : s) r += c == '\'' ? "''" : std::string(1, c);
+        return r + "'";
+      };
+      out.push_back("DELETE FROM sqlite_sequence WHERE name = " + literal(tmp) + " AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = " + literal(name) + ")");
+      out.push_back("INSERT INTO sqlite_sequence (name, seq) SELECT " + literal(tmp) + ", seq FROM sqlite_sequence WHERE name = " + literal(name));
+    }
     out.push_back("DROP TABLE " + g.q(name));
     out.push_back("ALTER TABLE " + g.q(tmp) + " RENAME TO " + g.q(name));
   }
@@ -281,10 +422,8 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
   std::ranges::reverse(drops);
   for(auto* t : drops) out.push_back("DROP TABLE " + g.q(t->name));
 
-  for(auto& [name, i] : new_ix) {
-    if(!rebuild.contains(i.table) && has_same(old_ix, name, i)) continue;
-    out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + g.q(i.column) + ")");
-  }
+  for(auto& [name, i] : new_ix)
+    if(rebuild.contains(i.table)) create_index(name, i);
   return plan;
 }
 

@@ -25,9 +25,11 @@ add_library(orm INTERFACE)
 add_library(orm::orm ALIAS orm)
 
 orm_library(core
+  src/orm/codec.cpp
   src/orm/core.cpp
   src/orm/db.cpp
   src/orm/pool.cpp
+  src/orm/types.cpp
   src/orm/migrate/cli.cpp
   src/orm/migrate/diff.cpp
   src/orm/migrate/runner.cpp
@@ -59,7 +61,7 @@ if(ORM_WITH_SQLITE)
     target_link_libraries(orm_sqlite3 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_link_libraries(orm_sqlite PUBLIC orm_sqlite3)
   else()
-    find_package(SQLite3 3.37 REQUIRED)
+    find_package(SQLite3 3.38 REQUIRED)
     target_link_libraries(orm_sqlite PUBLIC SQLite3::SQLite3)
   endif()
 endif()
@@ -102,7 +104,8 @@ if(ORM_BUILD_TESTS)
   set(DOCTEST_WITH_TESTS OFF CACHE BOOL "")
   FetchContent_MakeAvailable(doctest)
 
-  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_tls.cpp)
+  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_types.cpp tests/test_tls.cpp
+    tests/test_review.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
   if(NOT ORM_WITH_POSTGRES)
@@ -121,8 +124,10 @@ if(ORM_BUILD_TESTS)
       ENVIRONMENT LC_ALL=C
       RESOURCE_LOCK build_dir)
   endfunction()
+  orm_compile_fail(unknown_index_column "names an unknown column")
   orm_compile_fail(other_table_column "cannot convert 'orm::Expr<Post>' to 'const orm::Expr<User>&'")
   orm_compile_fail(value_type_mismatch "invalid conversion from 'const char\\*' to 'orm::Col<")
+  orm_compile_fail(lossy_numeric_comparison "use of deleted function")
   orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")
   orm_compile_fail(runtime_sql_pointer "call to consteval function 'orm::Sql\\(input\\)' is not a constant expression")
 

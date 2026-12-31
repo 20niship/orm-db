@@ -9,8 +9,14 @@ SqliteDriver::SqliteDriver(const std::string& path) {
     throw Error("sqlite open: " + msg);
   }
   sqlite3_busy_timeout(db_, 5000);
-  exec("PRAGMA foreign_keys = ON");
-  exec("PRAGMA journal_mode = WAL");
+  // constructor が例外を投げると destructor は呼ばれないので、ここで閉じる。
+  try {
+    exec("PRAGMA foreign_keys = ON");
+    exec("PRAGMA journal_mode = WAL");
+  } catch(...) {
+    sqlite3_close_v2(db_);
+    throw;
+  }
 }
 
 SqliteDriver::~SqliteDriver() {
@@ -39,6 +45,8 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
     int rc;
     if(auto* n = std::get_if<std::int64_t>(&v))
       rc = sqlite3_bind_int64(raw, i + 1, *n);
+    else if(auto* x = std::get_if<Scaled>(&v))
+      rc = sqlite3_bind_int64(raw, i + 1, x->value);
     else if(auto* d = std::get_if<double>(&v))
       rc = sqlite3_bind_double(raw, i + 1, *d);
     else if(auto* s = std::get_if<std::string>(&v))

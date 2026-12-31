@@ -17,7 +17,14 @@ struct Error : std::runtime_error {
 };
 
 using Blob = std::vector<std::byte>;
-using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob>;
+// 固定小数点数 (value / 10^scale)。SQLite は value を整数として、他の DB は 10 進の文字列として bind する。
+struct Scaled {
+  std::int64_t value;
+  int scale;
+  bool operator==(const Scaled&) const = default;
+};
+std::string to_string(Scaled v);
+using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob, Scaled>;
 
 struct Rows {
   std::vector<std::string> columns;

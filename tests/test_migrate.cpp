@@ -181,9 +181,9 @@ TEST_CASE("snapshot は版番号を持ち、版番号のない旧形式も読め
   CHECK(schema[0].name == "p");
   CHECK(schema[0].columns.at(0).pk);
   const auto current = orm::migrate::serialize(schema);
-  CHECK(current == "V 1\n" + legacy);
+  CHECK(current == "V 2\nT \"p\"\nC \"id\" 2 0 1 0 0 0 0 \"\" \"\" \"\" 0 0 0 0\n");
   CHECK(orm::migrate::serialize(orm::migrate::parse(current)) == current);
-  CHECK_THROWS_AS(orm::migrate::parse("V 2\n" + legacy), orm::Error);
+  CHECK_THROWS_AS(orm::migrate::parse("V 3\n" + legacy), orm::Error);
   CHECK_THROWS_AS(orm::migrate::parse("V x\n" + legacy), orm::Error);
   CHECK_THROWS_AS(orm::migrate::parse(legacy + "V 1\n"), orm::Error);
 }

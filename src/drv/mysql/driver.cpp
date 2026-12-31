@@ -27,7 +27,14 @@ MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
     throw Error("mysql connect: " + msg);
   }
   // 識別子の quote と文字列の解釈をサーバー設定に依存させない。
-  exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+  // constructor が例外を投げると destructor は呼ばれないので、ここで閉じる。
+  try {
+    exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+    exec("SET SESSION time_zone = '+00:00'");
+  } catch(...) {
+    mysql_close(conn_);
+    throw;
+  }
 }
 
 MysqlDriver::~MysqlDriver() {
@@ -100,6 +107,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
   if(mysql_stmt_param_count(st.get()) != params.size()) throw Error("mysql: parameter count mismatch");
 
   std::vector<MYSQL_BIND> in(params.size()); // 値初期化でゼロ埋め
+  std::vector<std::string> decimals(params.size());
   for(std::size_t i = 0; i < params.size(); ++i) {
     const Value& v = params[i];
     MYSQL_BIND& b = in[i];
@@ -113,6 +121,12 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
       b.buffer_type = MYSQL_TYPE_STRING;
       b.buffer = const_cast<char*>(s->data());
       b.buffer_length = s->size();
+    } else if(auto* x = std::get_if<Scaled>(&v)) {
+      // 文字列として渡すと DECIMAL との比較が浮動小数になるので、DECIMAL と指定する。
+      decimals[i] = to_string(*x);
+      b.buffer_type = MYSQL_TYPE_NEWDECIMAL;
+      b.buffer = decimals[i].data();
+      b.buffer_length = decimals[i].size();
     } else if(auto* bl = std::get_if<Blob>(&v)) {
       b.buffer_type = MYSQL_TYPE_BLOB;
       // 空 Blob の data() は nullptr になりうる。そのまま渡すと NULL として扱われる。
@@ -152,6 +166,16 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
     for(unsigned i = 0; i < n; ++i) {
       if(null[i]) {
         row.emplace_back();
+        continue;
+      }
+      // 浮動小数は文字列への変換を client に任せると長さが取れず 0 になるので、double で受け取る。
+      if(fields[i].type == MYSQL_TYPE_FLOAT || fields[i].type == MYSQL_TYPE_DOUBLE) {
+        double d = 0;
+        MYSQL_BIND one{};
+        one.buffer_type = MYSQL_TYPE_DOUBLE;
+        one.buffer = &d;
+        check(mysql_stmt_fetch_column(st.get(), &one, i, 0));
+        row.emplace_back(d);
         continue;
       }
       std::string s(len[i], '\0');
