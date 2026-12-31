@@ -42,9 +42,13 @@ std::string PostgresDdl::column(const Column& c, bool inline_pk) const {
 void PostgresDdl::alter_column(const std::string& table, const Column& old, const Column& now, std::vector<std::string>& out) const {
   const std::string col = "ALTER TABLE " + q(table) + " ALTER COLUMN " + q(now.name) + " ";
   // text への変更以外は明示の cast が要る (text への cast は長さ超過を黙って切り詰めるので付けない)。
-  if(type(old) != type(now)) out.push_back(col + "TYPE " + type(now) + (now.type == Type::text ? "" : " USING " + q(now.name) + "::" + type(now)));
+  const bool retype = type(old) != type(now);
+  // 古い DEFAULT が新しい型に変換できないと TYPE が失敗するので、外してから付け直す。
+  const bool reset = retype && !old.def.empty();
+  if(reset) out.push_back(col + "DROP DEFAULT");
+  if(retype) out.push_back(col + "TYPE " + type(now) + (now.type == Type::text ? "" : " USING " + q(now.name) + "::" + type(now)));
   if(old.nullable != now.nullable) out.push_back(col + (now.nullable ? "DROP NOT NULL" : "SET NOT NULL"));
-  if(old.def != now.def) out.push_back(col + (now.def.empty() ? "DROP DEFAULT" : "SET DEFAULT " + now.def));
+  if(reset ? !now.def.empty() : old.def != now.def) out.push_back(col + (now.def.empty() ? "DROP DEFAULT" : "SET DEFAULT " + now.def));
 }
 
 // 主キーの制約名はテーブルを rename しても変わらないので、適用時に調べる。

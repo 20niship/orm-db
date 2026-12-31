@@ -307,9 +307,11 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       for(auto& [fk, f] : old_fk) {
         const bool child = g.fk_uses_child_index() && f.table == i.table && f.column == i.columns.front();
         const bool parent = i.unique && i.columns.size() == 1 && f.ref_table == i.table && f.ref_column == i.columns.front();
-        if(!(child || parent) || !has_same(new_fk, fk, f) || !readded.insert(fk).second) continue;
+        // 削除するテーブルの FK も、テーブルの削除は後なので先に外す。
+        const bool kept = find(now, f.table);
+        if(!(child || parent) || (kept && !has_same(new_fk, fk, f)) || !readded.insert(fk).second) continue;
         out.push_back(g.drop_foreign_key(f.table, fk));
-        add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
+        if(kept) add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
       }
     out.push_back(g.drop_index(name, i.table));
   }
@@ -418,8 +420,10 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
     for(auto* t : drops) pending.insert(t->name);
     for(auto* t : drops) {
       pending.erase(t->name);
-      for(auto& c : t->columns)
-        if(pending.contains(c.ref_table)) out.push_back(g.drop_foreign_key(t->name, DdlDialect::fk_name(t->name, c)));
+      for(auto& c : t->columns) {
+        const std::string name = DdlDialect::fk_name(t->name, c);
+        if(pending.contains(c.ref_table) && !readded.contains(name)) out.push_back(g.drop_foreign_key(t->name, name));
+      }
     }
   }
   std::ranges::reverse(drops);

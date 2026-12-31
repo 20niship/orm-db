@@ -239,3 +239,120 @@ TEST_CASE("引用符や $ を含むテーブル名でも主キーを変更でき
     }
   }
 }
+
+namespace {
+namespace loose {
+struct Cell {
+  [[= orm::primary_key]] std::int64_t id;
+  std::optional<std::string> note;
+  [[= orm::max_length(16)]] std::string amount;
+};
+} // namespace loose
+namespace required {
+struct Cell {
+  [[= orm::primary_key]] std::int64_t id;
+  std::string note;
+  [[= orm::max_length(16)]] std::string amount;
+};
+} // namespace required
+namespace numeric {
+struct Cell {
+  [[= orm::primary_key]] std::int64_t id;
+  std::optional<std::string> note;
+  std::int64_t amount;
+};
+} // namespace numeric
+} // namespace
+
+TEST_CASE("T-18: 既存の行で失敗する NOT NULL 化と型変更は、行を残す") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      for(const bool retype : {false, true}) {
+        CAPTURE(retype);
+        orm::Db db(backend.connect());
+        test::Migrations m(db, "tighten", {"Cell"});
+        m.step("a", orm::schema_of<loose::Cell>());
+        db.insert(loose::Cell{1, std::nullopt, "abc"});
+        const auto next = retype ? orm::schema_of<numeric::Cell>() : orm::schema_of<required::Cell>();
+        CHECK_THROWS_WITH_AS(orm::migrate::generate(m.dir, "b", next, db.dialect()), doctest::Contains("destructive"), orm::Error);
+        REQUIRE(orm::migrate::generate(m.dir, "b", next, db.dialect(), true).has_value());
+        // SQLite は数値にできない文字列をそのまま保持するので、型変更は成功する。
+        if(retype && db.dialect() == orm::Dialect::sqlite)
+          CHECK(orm::migrate::apply(db, m.dir).size() == 1);
+        else
+          CHECK_THROWS_AS(orm::migrate::apply(db, m.dir), orm::Error);
+        const auto row = db.run("SELECT id, note, amount FROM " + orm::quote_ident(db.dialect(), "Cell")).rows;
+        REQUIRE(row.size() == 1);
+        CHECK(std::holds_alternative<std::monostate>(row[0][1]));
+        CHECK(test::text_of(row[0][2]) == "abc");
+      }
+    }
+  }
+}
+
+namespace {
+namespace defaulted {
+struct Flag {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::default_sql("'7'")]] std::string value;
+};
+} // namespace defaulted
+namespace redefaulted {
+struct Flag {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::default_sql("7")]] std::int64_t value;
+};
+} // namespace redefaulted
+} // namespace
+
+TEST_CASE("DEFAULT のある列の型を変えて、戻せる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::Migrations m(db, "retype_default", {"Flag"});
+      m.step("a", orm::schema_of<defaulted::Flag>());
+      db.insert(defaulted::Flag{1, "42"});
+      const auto before = test::catalog(db, {"Flag"});
+      m.step("b", orm::schema_of<redefaulted::Flag>());
+      CHECK(db.from<redefaulted::Flag>().first()->value == 42);
+      CHECK(orm::migrate::rollback(db, m.dir, true) == "0002_b");
+      CHECK(test::catalog(db, {"Flag"}) == before);
+      CHECK(db.from<defaulted::Flag>().first()->value == "42");
+    }
+  }
+}
+
+namespace {
+namespace linked {
+struct Base {
+  [[= orm::primary_key]] std::int64_t id;
+  [[ = orm::unique, = orm::max_length(32) ]] std::string code;
+};
+struct Leaf {
+  [[= orm::primary_key]] std::int64_t id;
+  [[ = orm::references(^^Base::code), = orm::max_length(32) ]] std::string base;
+};
+} // namespace linked
+namespace renamed_base {
+struct[[ = orm::table("Root"), = orm::renamed_from("Base") ]] Base {
+  [[= orm::primary_key]] std::int64_t id;
+  [[ = orm::unique, = orm::max_length(32) ]] std::string code;
+};
+} // namespace renamed_base
+} // namespace
+
+TEST_CASE("参照元のテーブルを削除し、参照先を rename できる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::Migrations m(db, "drop_child", {"Leaf", "Base", "Root"});
+      m.step("a", orm::schema_of<linked::Leaf, linked::Base>());
+      db.insert(linked::Base{1, "x"});
+      m.step("b", orm::schema_of<renamed_base::Base>());
+      CHECK(db.from<renamed_base::Base>().count() == 1);
+      CHECK(orm::migrate::rollback(db, m.dir, true) == "0002_b");
+      CHECK(db.from<linked::Base>().count() == 1);
+      CHECK_THROWS_AS(db.insert(linked::Leaf{1, "none"}), orm::ForeignKeyViolation);
+    }
+  }
+}
