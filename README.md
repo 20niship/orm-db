@@ -4,7 +4,7 @@ C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (202
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK まで。残りは phase 5、6 で実装する。
+GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK、既存 DB からの struct 生成 (pull)、baseline、drift、seed まで。残りは phase 6 で実装する。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -39,8 +39,8 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | migration の生成と適用 | ○ | ○ | ○ (Alembic) | 済 | `app generate <name>`、`app apply` | 直前の snapshot との差分から SQL を生成 |
 | down migration | △ | ○ | ○ | 済 | `app rollback` | 生成時に `down.sql` も作る |
 | 主キー変更・循環 FK | — | — | — | 済 | struct を変えて `generate` | SQLite は作り直し、他は制約の付け替え |
-| 既存 DB の introspection | ○ | ○ | ○ | P5 | `app pull`、`app baseline`、`app drift` | 各 DB の catalog を `Schema` に変換 |
-| seed | ○ | △ | × | P5 | `app seed` | 利用者の関数を transaction 内で呼ぶ |
+| 既存 DB の introspection | ○ | ○ | ○ | 済 | `app pull`、`app baseline`、`app drift` | 各 DB の catalog を `Schema` に変換 |
+| seed | ○ | △ | × | 済 | `app seed` | 利用者の関数を transaction 内で呼ぶ |
 | 日時・Decimal・UUID・JSON・enum 型 | ○ | ○ | ○ | 済 | struct のメンバの型にする | `Codec<T>` が `Value` と相互変換 |
 | 複合 index / unique | ○ | ○ | ○ | 済 | `struct [[=orm::composite_unique("a,b")]] T` | `Table` に index 定義の一覧を持つ |
 | クエリログ・エラー分類 | ○ | ○ | ○ | 済 | `db.on_query = ...`、`catch (const orm::UniqueViolation&)` | `Db` で計測し、driver が各 DB のエラーコードを変換 |
@@ -87,7 +87,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | 全件 update / delete の事故 | Prisma は `updateMany` などを明示的に呼ぶ | `where` がなければ例外 (済) | 全件は `.all_rows().remove()` | 実行前に条件の有無を検査する |
 | migration でのデータ消失 | Prisma 8 は削除か rename かを確認 | 破壊的変更は許可制 (済) | `--allow-destructive`、`rollback --allow-data-loss` | 差分計算が破壊的な変更を別の一覧にする |
 | migration の同時実行・改変 | 一般に履歴テーブル・checksum・lock で防ぐ | 同じ方式 (済) | `app apply` | SQLite は `BEGIN IMMEDIATE`、他は advisory lock |
-| 既存 DB 由来の名前によるコード注入 | — | 生成コードに不正な名前を書かない (P5) | `app pull` の警告を確認する | C++ の識別子として検査し、文字列は escape する |
+| 既存 DB 由来の名前によるコード注入 | — | 生成コードに不正な名前を書かない (済) | `app pull` の警告を確認する | C++ の識別子として検査し、文字列は escape する。DEFAULT は定数だけを解析して書き直す |
 | エラーやログからの漏洩 | 利用者側の設定に依存 | `QueryEvent` に bind 値を含めない (済) | `db.on_query` | PostgreSQL は行の値を含む DETAIL を返さない |
 
 ### 利用側で必要な対策
@@ -148,13 +148,13 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - **timeout**: PostgreSQL は `statement_timeout`、MariaDB は `max_statement_time`、MySQL は `max_execution_time` (SELECT だけに効く)、SQLite は progress handler を使う。SQLite の lock 待ち (5 秒) は中断できない。超えた文は `orm::Error` になる。
 - **for_update**: SQLite では何もしない。PostgreSQL は `left_join`、`distinct`、`group_by`、集計との併用をエラーにする。
 
-### migration (済と P5)
+### migration (済)
 
 1. `generate`: struct のスキーマと直前の snapshot を比較する。DB 接続は不要。
 2. `migrations/NNNN_name/` に `up.sql`、`down.sql`、`schema.snapshot` を書く。`down.sql` は逆向きの差分で、rename は逆向きの RENAME になる。
 3. `apply`: lock を取り、未適用分を順に実行して履歴テーブルに記録する。適用済みより前の名前の migration が残っている場合は、何も実行しない。
 4. `rollback`: 最後に適用した migration の `down.sql` を実行して、履歴から消す。`up.sql` と `down.sql` は `--> statement-breakpoint` の行より後ろの文だけを実行するので、その前に SQL があると拒否する。
-5. `pull` と `baseline` (P5): 既存 DB から struct を生成し、最初の migration を実行せずに適用済みにする。
+5. `pull` と `baseline`: 既存 DB から struct を生成し、最初の migration を実行せずに適用済みにする。
 
 - SQLite は列の型や FK を ALTER できないため、テーブルを作り直してデータを移す。
 - MySQL の DDL は rollback できない。`apply` や `rollback` が途中で失敗すると、記録に残して以降を止める。
@@ -162,6 +162,21 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - 主キーを変える場合は、関係する FK を外して付け直す。PostgreSQL の主キーの制約名は適用時に調べるので、snapshot には持たない。
 - 主キーの変更は、既存の行 (重複や NULL) で失敗しうるので `--allow-destructive` が必要である。
 - MySQL の migration の間は `NO_AUTO_VALUE_ON_ZERO` を付ける (AUTO_INCREMENT を付けるときに、既存の 0 が振り直されないようにする)。
+
+#### 既存 DB の取り込みと drift
+
+1. `app pull src/db` で `src/db/models.hpp` を作る。struct は `namespace pulled` に入り、全テーブルの `pulled::schema()` もできる。既存のファイルは上書きしない。表せない項目は警告になる。
+2. 生成した struct を `orm::migrate::cli<pulled::User, ...>` に渡し、`app generate init` で最初の migration を作る (`up.sql` は実行しない)。
+3. `app baseline` で適用済みにする。DB が `init` の snapshot と違う場合は、何も作らずに失敗する。違いを承知で進める場合は `--allow-drift` を付ける。
+
+`drift` は、最後に適用した migration の snapshot と実 DB を、DB 上の表現 (列の型、NULL、DEFAULT、主キー、CHECK、FK、index) で比べる。違いがあれば表示して終了コード 1 を返す。DB は変えない。
+
+- 読むのは、PostgreSQL は現在の schema、MySQL は現在の database である。view、trigger、生成列、部分 index と式の index、複合 FK、`enum class` 以外の CHECK は読まずに警告し、drift で比べない。
+- 対応する型がない列は `std::string` として書き出し、drift は型の違いとして報告する。読み書きできるとは限らない。
+- DEFAULT は数値、文字列、`true` / `false`、`CURRENT_TIMESTAMP` などの定数だけを書き出す。式は警告して省く。`default_sql` に式を書いた場合は、DB が式を書き換えるので drift が違いと判定することがある。
+- index と制約の名前は比べない。ORM の命名 (`uq_テーブル_列`、`fk_テーブル_列`、`ck_テーブル_列` など) と違う名前は警告する。その index や制約を削除する後の migration は失敗する。
+- 省いた列がある状態で `--allow-drift` を使うと、後の SQLite のテーブル作り直しでその列のデータが失われる。
+- SQLite の driver は接続時に `journal_mode = WAL` にするので、`pull` や `baseline` でもファイルの journal mode は変わる (データとスキーマは変わらない)。
 
 #### rollback の注意
 
@@ -354,8 +369,8 @@ auto users = orm::sync_wait(load());
 int main(int argc, char** argv) {
   const auto connect = [] { return orm::sqlite("app.db"); };
   return orm::migrate::cli<User, Post, Tag, UserTag>(
-      argc, argv, orm::Dialect::sqlite, connect);
-  // P5: 第 5 引数の後に {.seed = [](orm::Db& db) { ... }} を渡す
+      argc, argv, orm::Dialect::sqlite, connect,
+      {.dir = "migrations", .seed = [](orm::Db& db) { db.insert(Tag{.name = "c++"}); }});
 }
 ```
 
@@ -365,10 +380,10 @@ int main(int argc, char** argv) {
 | `apply` | 済 | 未適用分を適用する |
 | `status` | 済 | 適用状況を表示する |
 | `rollback [--allow-data-loss]` | 済 | 直前の 1 件を戻す。データが消える場合はフラグが必要 |
-| `pull <dir>` | P5 | 既存 DB から struct のヘッダを出力する |
-| `baseline` | P5 | 最初の migration を実行せず適用済みにする |
-| `drift` | P5 | 実 DB と snapshot の違いを表示する |
-| `seed` | P5 | 初期データを投入する |
+| `pull <dir>` | 済 | 既存 DB から `<dir>/models.hpp` を出力する |
+| `baseline [--allow-drift]` | 済 | 最初の migration を実行せず適用済みにする。履歴が空のときだけ |
+| `drift` | 済 | 実 DB と snapshot の違いを表示する。違いがあれば終了コード 1 |
+| `seed` | 済 | `CliOptions::seed` を 1 transaction で呼ぶ。失敗すると何も残らない (MySQL の DDL は暗黙に commit するので、行の操作だけを行う) |
 
 列の rename は `[[=orm::renamed_from("name")]]` を付けると RENAME COLUMN になる。rename 先の名前がすでにある場合 (列 `a` を削除して `b` を `a` にするなど) は生成しないので、先の migration で削除する。C++ の名前にできない列は `[[=orm::column("user-id")]]` で対応する。
 
@@ -398,7 +413,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 21 件、うち doctest 94 ケース)。phase 4 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 21 件、うち doctest 102 ケース)。phase 5 は CI (本物の MySQL 8.4、Linux) では未確認である。phase 4 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -419,7 +434,8 @@ cmake --build build && ctest --test-dir build
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
-| テスト戦略の T-1〜T-22 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
+| テスト戦略の T-1〜T-25 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
+| `pull` (出力をコンパイルして実行)、`baseline`、`drift`、`seed` の失敗経路 | 3 DB で成功 (macOS。MySQL は MariaDB) |
 | `rollback`、主キーの変更、循環 FK、MySQL の insert の読み直し | 3 DB で成功 (macOS。MySQL は MariaDB) |
 | DDL の分割 (4-1) | 乱数で作った 20000 組の差分の SQL が、分割前と一致 |
 | 乱数で作った 400 組のスキーマ (空のテーブル) の up → down → up | 適用できた組は、3 DB で catalog が一致 |
@@ -440,7 +456,7 @@ cmake --build build && ctest --test-dir build
 - PostgreSQL は文が失敗した transaction を続けられない。例外を握りつぶして進んでも `transaction()` は最後に例外を投げる。失敗を許す場合は内側の `transaction()` で囲む。
 - MySQL / MariaDB は deadlock で transaction 全体を rollback する。transaction 内で例外を握りつぶさない。
 - 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
-- DB を手で変更したずれ (drift) は、phase 5 まで検出できない。
+- DB を手で変更したずれ (drift) は `drift` で確認する。比べない項目は「既存 DB の取り込みと drift」を参照。
 - MySQL の DDL は rollback できない。migration は適用前に複製の DB で試し、バックアップを取る。
 - GCC 16 の reflection は新しい機能なので、コンパイラの版を固定する。
 
@@ -510,9 +526,9 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-20 | 2 接続が同時に `apply` しても、各 migration は 1 回だけ実行される | 並行 | 3 DB | 4 | 済 |
 | T-21 | 旧版で作った `migrations/` を fixture として commit し、現行版で `apply` と `generate` ができる | 互換性 | 3 DB | 4 | 済 |
 | T-22 | DML 権限だけのユーザーで CRUD は成功し、`apply` は失敗して何も残らない | 最小権限 | PostgreSQL、MySQL / MariaDB | 4 | 済 |
-| T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 未 |
-| T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 未 |
-| T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 未 |
+| T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 済 |
+| T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 済 |
+| T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 済 |
 | T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 未 |
 | T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse、`Uuid` / `Decimal` / 日時の parse に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 未 |
 | T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 未 |
@@ -521,7 +537,7 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装して CI で確認した。phase 5 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装して CI で確認した。phase 5 は実装し、macOS の 3 DB で確認した。phase 6 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -530,7 +546,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | 2 (済) | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
 | 3 (済) | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルと `IN` | 2 | 失敗時に親子がまとめて rollback される |
 | 4 (済) | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
-| 5 | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
+| 5 (済) | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
 | 6 | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
 | 7 | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用でき、Windows の可否が確定する |
 
@@ -596,10 +612,10 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 5-1〜5-3 | SQLite、PostgreSQL、MySQL の読み取り | `drv/*/introspect` | 作ったスキーマを読むと差分ゼロ |
-| 5-4 | `pull` | `introspect/codegen` | 出力がコンパイルできる。不正な名前は報告する |
-| 5-5 | `baseline` と `drift` | `cli` | 手で列を足すと drift が出る |
-| 5-6 | `seed` | `CliOptions` | 失敗時は何も残らない |
+| 5-1〜5-3 (済) | SQLite、PostgreSQL、MySQL の読み取り | `drv/*/introspect` | 作ったスキーマを読むと差分ゼロ |
+| 5-4 (済) | `pull` | `introspect/codegen` | 出力がコンパイルできる。不正な名前は報告する |
+| 5-5 (済) | `baseline` と `drift` | `cli` | 手で列を足すと drift が出る |
+| 5-6 (済) | `seed` | `CliOptions` | 失敗時は何も残らない |
 
 #### phase 6: async
 
@@ -660,9 +676,9 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | `orm::migrate` | `Plan` | 生成 SQL と破壊的変更の一覧 | 済 | `diff(old, now, dialect)`、`down_diff(...)` | up と down の両方向に使う |
 | `orm::migrate` | `DdlDialect` と `SqliteDdl`, `PostgresDdl`, `MysqlDdl` | DDL 生成 | 済 | 直接は使わない | `ddl_for(dialect)` で選ぶ |
 | `orm::migrate` | `apply`、`rollback`、`Session` | 適用と履歴 | 済 | `apply(db, dir)`、`rollback(db, dir)` | 履歴テーブルと advisory lock |
-| `orm::migrate` | `CliOptions` | CLI の設定 | P5 | `{.dir = "migrations", .seed = fn}` | `cli<Models...>` の引数 |
+| `orm::migrate` | `CliOptions` | CLI の設定 | 済 | `{.dir = "migrations", .seed = fn}` | `cli<Models...>` の引数 |
 | `orm::migrate::detail` | `Index`, `Fk` | 差分計算用 | 済 | 直接は使わない | 名前をキーに比較する |
-| `orm::introspect` | `Report` | 読み取れなかった項目と drift | P5 | `introspect::read(db)` の戻り値 | `Schema` と警告の一覧 |
+| `orm::introspect` | `Report` | 読み取った結果 | 済 | `introspect::read(db)` の戻り値 | `Schema` と警告の一覧 |
 
 introspection と seed の処理は状態を持たないので、クラスにせず関数にする。
 
@@ -716,16 +732,18 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   │   │   ├── cli.hpp          # CLI command: 済 (4, 5)
 │   │   │   └── cli.cpp          # 済 (4, 5)
 │   │   └── introspect/
-│   │       ├── codegen.hpp      # pull の出力と drift: 新規 (5)
-│   │       └── codegen.cpp      # 新規 (5)
+│   │       ├── catalog.hpp      # 読み取りの共通処理 (tokenizer、DEFAULT の解析): 済 (5)
+│   │       ├── catalog.cpp      # 済 (5)
+│   │       ├── codegen.hpp      # pull の出力と drift の比較: 済 (5)
+│   │       └── codegen.cpp      # 済 (5)
 │   └── drv/                     # 特定の DB に依存する実装はすべてここ
 │       ├── sqlite/
 │       │   ├── driver.hpp       # SQLite driver: 済
 │       │   ├── driver.cpp       # 済
 │       │   ├── ddl.hpp          # SqliteDdl: 済 (4)
 │       │   ├── ddl.cpp          # 済 (4)
-│       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
-│       │   └── introspect.cpp   # 新規 (5)
+│       │   ├── introspect.hpp   # 実 DB の読み取り: 済 (5)
+│       │   └── introspect.cpp   # 済 (5)
 │       ├── postgres/
 │       │   ├── driver.hpp       # PostgreSQL driver: 済
 │       │   ├── driver.cpp       # 済
@@ -733,15 +751,15 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │       │   ├── placeholders.cpp # 済
 │       │   ├── ddl.hpp          # PostgresDdl: 済 (4)
 │       │   ├── ddl.cpp          # 済 (4)
-│       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
-│       │   └── introspect.cpp   # 新規 (5)
+│       │   ├── introspect.hpp   # 実 DB の読み取り: 済 (5)
+│       │   └── introspect.cpp   # 済 (5)
 │       └── mysql/
 │           ├── driver.hpp       # MySQL / MariaDB driver: 済
 │           ├── driver.cpp       # 済
 │           ├── ddl.hpp          # MysqlDdl: 済 (4)
 │           ├── ddl.cpp          # 済 (4)
-│           ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
-│           └── introspect.cpp   # 新規 (5)
+│           ├── introspect.hpp   # 実 DB の読み取り: 済 (5)
+│           └── introspect.cpp   # 済 (5)
 ├── tests/
 │   ├── main.cpp                 # doctest の main: 済 (0)
 │   ├── test_core.cpp            # ? 変換と quote: 済 (0)
@@ -762,7 +780,7 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   ├── test_insert.cpp          # 済 (4)
 │   ├── test_migration_safety.cpp # 済 (4)
 │   ├── fixtures/migrations/     # phase 3 の版が生成した migration: 済 (4)
-│   ├── test_introspect.cpp      # 新規 (5)
+│   ├── test_introspect.cpp      # 済 (5)
 │   ├── test_async.cpp           # 新規 (6)
 │   ├── compile_fail/
 │   │   ├── models.hpp           # 共通のモデル: 済 (0)
