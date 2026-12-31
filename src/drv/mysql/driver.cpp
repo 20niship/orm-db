@@ -10,7 +10,8 @@ MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
   mysql_options(conn_, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
   mysql_options(conn_, MYSQL_SET_CHARSET_NAME, "utf8mb4");
   if(!c.ssl_ca.empty()) {
-    mysql_ssl_set(conn_, nullptr, nullptr, c.ssl_ca.c_str(), nullptr, nullptr);
+    // mysql_ssl_set は MySQL 8.3 以降の libmysqlclient にないので使わない。
+    mysql_options(conn_, MYSQL_OPT_SSL_CA, c.ssl_ca.c_str());
 #ifdef MARIADB_BASE_VERSION
     const my_bool verify = 1;
     mysql_options(conn_, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);

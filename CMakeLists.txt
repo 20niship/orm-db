@@ -102,7 +102,7 @@ if(ORM_BUILD_TESTS)
   set(DOCTEST_WITH_TESTS OFF CACHE BOOL "")
   FetchContent_MakeAvailable(doctest)
 
-  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp)
+  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_tls.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
   if(NOT ORM_WITH_POSTGRES)
