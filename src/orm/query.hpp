@@ -12,7 +12,7 @@ struct QueryState {
   std::optional<Frag> having;
   std::vector<Frag> order;
   std::optional<std::int64_t> limit, offset;
-  bool distinct = false, all = false;
+  bool distinct = false, for_update = false, all = false;
 };
 
 // a AND b
@@ -81,6 +81,11 @@ public:
   }
   Query& offset(std::int64_t n) {
     s_.offset = non_negative(n);
+    return *this;
+  }
+  // 読んだ行を transaction の終わりまで lock する。SQLite は何もしない (書き込みの transaction は 1 つだけ)。
+  Query& for_update() {
+    s_.for_update = true;
     return *this;
   }
   // where なしの update/remove は .all() を明示しないと失敗する。
@@ -153,6 +158,7 @@ private:
     // order_by/limit を無視して全件書き換えるのを防ぐ。
     if(s_.limit || s_.offset || !s_.order.empty()) throw Error("update/remove does not support order_by/limit/offset");
     if(!s_.group.parts.empty() || s_.having || s_.distinct) throw Error("update/remove does not support group_by/having/distinct");
+    if(s_.for_update) throw Error("update/remove does not support for_update");
   }
   Db& db_;
   detail::QueryState s_;
@@ -180,6 +186,7 @@ template <class T, class... J> std::int64_t Query<T, J...>::count() {
     s.order.clear();
     s.limit.reset();
     s.offset.reset();
+    s.for_update = false;
     Frag list;
     if(s.distinct)
       list = detail::column_list<T>();

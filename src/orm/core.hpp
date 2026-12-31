@@ -1,5 +1,6 @@
 // 値・エラー・生SQL・ドライバ境界。DB ライブラリには依存しない。
 #pragma once
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -55,6 +56,10 @@ struct Driver {
   virtual Rows exec(std::string_view sql, std::span<const Value> params = {}) = 0;
   virtual Dialect dialect() const = 0;
   virtual bool ok() const { return true; }
+  // transaction の中で DB 側がそれを勝手に rollback したら false。
+  virtual bool tx_active() const { return true; }
+  // 1 文の実行時間の上限。0 なら無制限。
+  virtual void set_statement_timeout(std::chrono::milliseconds) { throw Error("statement timeout is not supported by this driver"); }
   // 1 文で bind できる値の数の上限。
   virtual std::size_t max_params() const { return 65535; }
   // MySQL の upsert で挿入しようとした行を別名で参照する (8.0.19 以降)。false なら VALUES(col)。

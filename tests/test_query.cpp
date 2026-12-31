@@ -1,5 +1,10 @@
 // エラー分類、ログ、insert_many、upsert、join と集計、transaction の設定。
+#include <latch>
+#include <thread>
+#include <utility>
+
 #include "orm/migrate.hpp"
+#include "orm/pool.hpp"
 #include "test_util.hpp"
 
 using orm::col;
@@ -257,6 +262,140 @@ TEST_CASE("Decimal、浮動小数、日付の集計") {
       CHECK(t.first_day == 1969y / 7 / 20);
       CHECK(db.from<Wallet>().select_column(orm::max(col<^^Wallet::amount>)).at(0) == Money::parse("9999999999.99"));
       CHECK(db.from<Wallet>().group_by(col<^^Wallet::id>).having(orm::sum(col<^^Wallet::amount>) > orm::Decimal<18, 2>::parse("1.00")).count() == 2);
+    }
+  }
+}
+
+TEST_CASE("直列化失敗は retries の回数まで transaction 全体を再試行する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      int attempts = 0;
+      db.transaction({.isolation = orm::Isolation::serializable, .retries = 3}, [&] {
+        db.insert(Author{0, "a@example.com", "a", Role::member});
+        if(++attempts < 3) throw orm::SerializationFailure("retry");
+      });
+      CHECK(attempts == 3);
+      CHECK(db.from<Author>().count() == 1);
+
+      attempts = 0;
+      const auto always = [&] {
+        db.transaction({.retries = 2}, [&] {
+          ++attempts;
+          db.transaction([&] { throw orm::SerializationFailure("retry"); });
+        });
+      };
+      CHECK_THROWS_AS(always(), orm::SerializationFailure);
+      CHECK(attempts == 3);
+      CHECK_FALSE(db.in_transaction());
+      CHECK_THROWS_AS(db.transaction([&] { db.transaction({.retries = 1}, [] {}); }), orm::Error);
+      for(auto level : {orm::Isolation::read_committed, orm::Isolation::repeatable_read})
+        db.transaction({.isolation = level}, [&] { db.from<Author>().where(col<^^Author::id> > 0).for_update().all(); });
+    }
+  }
+}
+
+TEST_CASE("deadlock した transaction は再試行で両方成功する") {
+  for(const auto& backend : test::backends()) {
+    // SQLite は書き込みの transaction が同時に 1 つなので deadlock しない。
+    if(std::string_view(backend.name) == "sqlite") continue;
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(Author{0, "a@example.com", "a", Role::member});
+      const auto b = db.insert(Author{0, "b@example.com", "b", Role::member});
+      std::latch locked(2);
+      std::atomic<int> attempts = 0, succeeded = 0;
+      const auto work = [&](std::int64_t first, std::int64_t second) {
+        try {
+          orm::Db conn(backend.connect());
+          bool wait = true;
+          conn.transaction({.retries = 3}, [&] {
+            ++attempts;
+            conn.from<Author>().where(col<^^Author::id> == first).for_update().first();
+            if(std::exchange(wait, false)) locked.arrive_and_wait();
+            conn.from<Author>().where(col<^^Author::id> == second).for_update().first();
+          });
+          ++succeeded;
+        } catch(const orm::Error& e) {
+          MESSAGE(e.what());
+        }
+      };
+      std::thread other(work, b.id, a.id);
+      work(a.id, b.id);
+      other.join();
+      CHECK(succeeded == 2);
+      CHECK(attempts >= 3);
+    }
+  }
+}
+
+TEST_CASE("失敗した文を握りつぶしても COMMIT が成功したように見えない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      bool committed = true;
+      try {
+        db.transaction([&] {
+          db.insert(Author{0, "a@example.com", "a", Role::member});
+          try {
+            db.insert(Author{0, "a@example.com", "dup", Role::member});
+          } catch(const orm::UniqueViolation&) {
+          }
+        });
+      } catch(const orm::Error&) {
+        committed = false;
+      }
+      // PostgreSQL は transaction 全体が失敗し、他は失敗した文だけが取り消される。
+      CHECK(committed == (db.dialect() != orm::Dialect::postgres));
+      CHECK(db.from<Author>().count() == (committed ? 1 : 0));
+      CHECK_FALSE(db.in_transaction());
+    }
+  }
+}
+
+TEST_CASE("statement timeout は長い文を中断し、Pool へ返すと解除される") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db setup(backend.connect());
+      reset(setup, backend.name);
+      const auto a = setup.insert(Author{0, "a@example.com", "a", Role::member});
+      setup.insert_many(std::vector<Article>(2000, Article{0, a.id, "t", 1}));
+      // 80 億行の直積。
+      const auto slow = orm::unsafe_sql("SELECT COUNT(*) FROM " + [&] {
+        const auto t = orm::quote_ident(setup.dialect(), "Article");
+        return t + " x, " + t + " y, " + t + " z WHERE x.likes + y.likes + z.likes < 0";
+      }());
+
+      orm::Pool pool(backend.connect, 1);
+      orm::Db* first = nullptr;
+      {
+        auto db = pool.acquire();
+        first = db.get();
+        db->set_statement_timeout(std::chrono::milliseconds(200));
+        const auto start = std::chrono::steady_clock::now();
+        CHECK_THROWS_AS(db->query(slow), orm::Error);
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+        CHECK(db->from<Author>().count() == 1);
+        // transaction の中で中断しても、後で使える。
+        CHECK_THROWS_AS(db->transaction([&] {
+          db->insert(Author{0, "b@example.com", "b", Role::member});
+          db->query(slow);
+        }),
+                        orm::Error);
+        CHECK_FALSE(db->in_transaction());
+        CHECK(db->from<Author>().count() == 1);
+        CHECK_THROWS_AS(db->transaction([&] { db->set_statement_timeout(std::chrono::seconds(1)); }), orm::Error);
+        CHECK_THROWS_AS(pool.acquire(std::chrono::milliseconds(50)), orm::Error);
+      }
+      auto db = pool.acquire(std::chrono::milliseconds(50));
+      CHECK(db.get() == first);
+      std::vector<std::string> sql;
+      db->on_query = [&](const orm::QueryEvent& e) { sql.emplace_back(e.sql); };
+      db->query("SELECT 1");
+      CHECK(sql.size() == 1);
     }
   }
 }

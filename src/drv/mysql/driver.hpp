@@ -26,6 +26,10 @@ public:
   bool ok() const override { return !broken_; }
   bool upsert_row_alias() const override { return !mariadb_ && mysql_get_server_version(conn_) >= 80019; }
 
+  bool tx_active() const override { return !rolled_back_; }
+  // MySQL は SELECT だけ、MariaDB はすべての文に効く。
+  void set_statement_timeout(std::chrono::milliseconds timeout) override;
+
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:
@@ -41,7 +45,7 @@ private:
   Rows prepared(std::string_view sql, std::span<const Value> params);
 
   MYSQL* conn_;
-  bool broken_ = false, mariadb_ = false;
+  bool broken_ = false, mariadb_ = false, rolled_back_ = false;
 };
 
 std::unique_ptr<Driver> mysql(const MysqlConfig& config);

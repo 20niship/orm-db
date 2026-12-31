@@ -4,6 +4,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <thread>
 
 #include "orm/expr.hpp"
 
@@ -33,6 +34,13 @@ template <class T> T read_row(const std::vector<Value>& row) {
 
 class Db;
 template <class T, class... J> class Query;
+
+// default_ は DB の既定 (PostgreSQL は read committed、MySQL は repeatable read)。SQLite は常に serializable。
+enum class Isolation { default_, read_committed, repeatable_read, serializable };
+struct TxOptions {
+  Isolation isolation = Isolation::default_;
+  int retries = 0; // SerializationFailure のときに全体をやり直す回数
+};
 
 // upsert の指定。on_conflict<...>() の update<...>() か do_nothing() で作る。
 template <class T> struct Conflict {
@@ -205,29 +213,39 @@ public:
   }
 
   // ---- transaction (入れ子は SAVEPOINT)。例外で rollback ----
-  template <class F> void transaction(F&& body) {
-    const std::string sp = "orm_sp_" + std::to_string(depth_);
-    const bool outer = depth_ == 0;
-    run(outer ? (dialect() == Dialect::sqlite ? "BEGIN IMMEDIATE" : "BEGIN") : "SAVEPOINT " + sp);
-    ++depth_;
-    try {
-      body();
-      run(outer ? std::string("COMMIT") : "RELEASE SAVEPOINT " + sp);
-      --depth_;
-    } catch(...) {
-      --depth_;
+  template <class F> void transaction(F&& body) { transaction(TxOptions{}, body); }
+  // retries を指定すると body は複数回実行される。isolation と retries は一番外側でだけ指定できる。
+  template <class F> void transaction(const TxOptions& options, F&& body) {
+    if(depth_ > 0 && (options.isolation != Isolation::default_ || options.retries != 0)) throw Error("isolation/retries can only be set on the outermost transaction");
+    for(int attempt = 1;; ++attempt) {
       try {
-        run(outer ? std::string("ROLLBACK") : "ROLLBACK TO SAVEPOINT " + sp);
-        if(!outer) run("RELEASE SAVEPOINT " + sp);
-      } catch(const Error&) {
-        // 元の例外を優先する。壊れた接続は Pool が破棄する。
-        if(outer) ++depth_;
+        begin(options.isolation);
+        try {
+          body();
+          commit();
+        } catch(...) {
+          rollback();
+          throw;
+        }
+        return;
+      } catch(const SerializationFailure&) {
+        if(attempt > options.retries || depth_ != 0) throw;
       }
-      throw;
+      std::this_thread::sleep_for(std::chrono::milliseconds(attempt * 5));
     }
   }
 
+  // 1 文の実行時間の上限。0 で解除。超えた文は Error になる。transaction の外で呼ぶ。
+  void set_statement_timeout(std::chrono::milliseconds timeout);
+
 private:
+  friend class Pool;
+  Rows exec(std::string_view sql, std::span<const Value> params);
+  std::string savepoint() const { return "orm_sp_" + std::to_string(depth_); }
+  void begin(Isolation isolation);
+  void commit();
+  void rollback();
+
   // INSERT する列と値。0 の自動採番と、DEFAULT を持つ列の nullopt は省く。
   template <class T> static void insert_values(const T& row, std::vector<const char*>& cols, std::vector<Value>& values) {
     template for(constexpr auto m : members<T>()) {
@@ -285,6 +303,7 @@ private:
 
   std::unique_ptr<Driver> driver_;
   int depth_ = 0;
+  std::chrono::milliseconds timeout_{0};
 };
 
 } // namespace orm

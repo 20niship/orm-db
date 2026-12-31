@@ -1,6 +1,7 @@
 #include "drv/mysql/driver.hpp"
 
 #include <cstdlib>
+#include <format>
 
 namespace orm {
 
@@ -36,7 +37,13 @@ MysqlDriver::~MysqlDriver() {
   mysql_close(conn_);
 }
 
+void MysqlDriver::set_statement_timeout(std::chrono::milliseconds timeout) {
+  const auto ms = timeout.count();
+  exec(mariadb_ ? std::format("SET SESSION max_statement_time = {}.{:03}", ms / 1000, ms % 1000) : std::format("SET SESSION max_execution_time = {}", ms));
+}
+
 Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
+  if(sql == "BEGIN" || sql == "ROLLBACK") rolled_back_ = false;
   // 引数なしは text protocol (SAVEPOINT などは prepared statement にできない)。
   return params.empty() ? plain(sql) : prepared(sql, params);
 }
@@ -44,6 +51,8 @@ Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
 [[noreturn]] void MysqlDriver::fail(const char* msg, unsigned code) {
   if(code >= 2000 && code < 3000) broken_ = true; // client 側エラーは接続を捨てる
   const std::string text = std::string("mysql: ") + msg;
+  // deadlock などは transaction 全体が rollback され、以降の文は autocommit になる。
+  if(code == 1020 || code == 1213) rolled_back_ = true;
   // errno は MySQL と MariaDB で番号が重ならないものだけを使う。
   switch(code) {
     case 1062:

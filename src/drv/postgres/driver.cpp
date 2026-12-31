@@ -69,6 +69,8 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
     if(state.starts_with("08") || state.starts_with("57P") || PQstatus(conn_) != CONNECTION_OK) throw ConnectionError(text);
     throw Error(text);
   }
+  // 失敗した transaction の COMMIT は、エラーにならず ROLLBACK される。
+  if(sql == "COMMIT" && std::string_view(PQcmdStatus(res.get())) == "ROLLBACK") throw Error("postgres: transaction was rolled back because a statement in it failed");
   Rows out;
   const int n = PQnfields(res.get());
   for(int c = 0; c < n; ++c) out.columns.emplace_back(PQfname(res.get(), c));

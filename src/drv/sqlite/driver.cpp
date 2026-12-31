@@ -17,6 +17,16 @@ SqliteDriver::~SqliteDriver() {
   sqlite3_close_v2(db_);
 }
 
+void SqliteDriver::set_statement_timeout(std::chrono::milliseconds timeout) {
+  timeout_ = timeout;
+  if(timeout.count() == 0) {
+    sqlite3_progress_handler(db_, 0, nullptr, nullptr);
+    return;
+  }
+  // 1000 命令ごとに期限を調べる。lock 待ち (busy_timeout) の時間は中断できない。
+  sqlite3_progress_handler(db_, 1000, [](void* self) -> int { return std::chrono::steady_clock::now() > static_cast<SqliteDriver*>(self)->deadline_; }, this);
+}
+
 void SqliteDriver::check(int rc) const {
   if(rc != SQLITE_OK) fail();
 }
@@ -68,6 +78,7 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
     check(rc);
   }
 
+  if(timeout_.count() != 0) deadline_ = std::chrono::steady_clock::now() + timeout_;
   Rows out;
   const int n = sqlite3_column_count(raw);
   for(int i = 0; i < n; ++i) out.columns.emplace_back(sqlite3_column_name(raw, i));

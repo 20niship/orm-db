@@ -16,6 +16,7 @@ Frag detail::select_sql(const char* table, const Frag& list, const QueryState& s
   else if(s.offset && d == Dialect::mysql)
     f.add(" LIMIT 18446744073709551615");
   if(s.offset) f.add(" OFFSET ").val(*s.offset);
+  if(s.for_update && d != Dialect::sqlite) f.add(" FOR UPDATE");
   return f;
 }
 
@@ -31,6 +32,54 @@ void Frag::render(Dialect d, std::string& sql, std::vector<Value>& params) const
 }
 
 Rows Db::run(std::string_view sql, std::span<const Value> params) {
+  // DB が勝手に rollback した後の文は autocommit になるので、実行しない。
+  if(depth_ > 0 && !driver_->tx_active()) throw Error("the transaction was already rolled back by the database");
+  return exec(sql, params);
+}
+
+void Db::begin(Isolation isolation) {
+  if(depth_ > 0) {
+    run("SAVEPOINT " + savepoint());
+  } else {
+    static constexpr const char* levels[] = {"", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"};
+    const std::string level = levels[static_cast<int>(isolation)];
+    if(dialect() == Dialect::sqlite) {
+      run("BEGIN IMMEDIATE");
+    } else if(dialect() == Dialect::postgres) {
+      run(level.empty() ? "BEGIN" : "BEGIN ISOLATION LEVEL " + level);
+    } else {
+      if(!level.empty()) run("SET TRANSACTION ISOLATION LEVEL " + level); // 次の transaction だけに効く
+      run("BEGIN");
+    }
+  }
+  ++depth_;
+}
+
+void Db::commit() {
+  run(depth_ == 1 ? std::string("COMMIT") : "RELEASE SAVEPOINT orm_sp_" + std::to_string(depth_ - 1));
+  --depth_;
+}
+
+void Db::rollback() {
+  const bool outer = --depth_ == 0;
+  try {
+    exec(outer ? std::string("ROLLBACK") : "ROLLBACK TO SAVEPOINT " + savepoint(), {});
+    if(!outer) exec("RELEASE SAVEPOINT " + savepoint(), {});
+  } catch(const Error&) {
+    // 元の例外を優先する。壊れた接続は Pool が破棄する。DB が rollback 済みなら失敗してよい。
+    if(outer && driver_->tx_active()) ++depth_;
+  }
+}
+
+void Db::set_statement_timeout(std::chrono::milliseconds timeout) {
+  if(timeout.count() < 0) throw Error("statement timeout must not be negative");
+  // PostgreSQL の SET は rollback で戻るので、transaction の中では変えない。
+  if(depth_ > 0) throw Error("set_statement_timeout() cannot be called inside a transaction");
+  driver_->set_statement_timeout(timeout);
+  timeout_ = timeout;
+}
+
+Rows Db::exec(std::string_view sql, std::span<const Value> params) {
   if(!on_query) return driver_->exec(sql, params);
   const auto start = std::chrono::steady_clock::now();
   // hook の例外を外へ出すと、実行済みの文や COMMIT が失敗に見えてしまう。
