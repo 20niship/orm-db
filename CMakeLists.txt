@@ -25,6 +25,7 @@ add_library(orm INTERFACE)
 add_library(orm::orm ALIAS orm)
 
 orm_library(core
+  src/orm/async.cpp
   src/orm/codec.cpp
   src/orm/core.cpp
   src/orm/db.cpp
