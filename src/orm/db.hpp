@@ -36,6 +36,12 @@ template <std::meta::info Fk> consteval std::meta::info referenced_key() {
   return find_attr(Fk, Attr::references)->target;
 }
 template <std::meta::info Fk> using Referenced = [:std::meta::parent_of(referenced_key<Fk>()):];
+// relation はキーを C++ の値で受け渡すので、FK と参照先の幅が違うと切り詰められて別の行が返る。
+template <std::meta::info Fk> consteval void check_key_type() {
+  using F = typename Col<Fk>::V;
+  using K = typename Col<referenced_key<Fk>()>::V;
+  static_assert(std::same_as<F, K> || (std::integral<F> && std::integral<K> && sizeof(F) == sizeof(K)), "the foreign key and the referenced member must have the same type");
+}
 // J の主キーが a と b の 2 つだけか。
 template <class J> consteval bool primary_key_is(std::meta::info a, std::meta::info b) {
   for(auto m : members<J>())
@@ -47,6 +53,8 @@ template <std::meta::info A, std::meta::info B> consteval void check_join_table(
   static_assert(A != B && std::meta::parent_of(A) == std::meta::parent_of(B), "many-to-many needs two different members of one join table");
   using J = [:std::meta::parent_of(A):];
   static_assert(primary_key_is<J>(A, B), "the two foreign keys must be the composite primary key of the join table");
+  check_key_type<A>();
+  check_key_type<B>();
 }
 } // namespace detail
 
@@ -194,6 +202,7 @@ public:
   // Fk は references() を持つメンバ。戻り値は参照先キー -> 親。
   template <std::meta::info Fk, class Child> auto parents(const std::vector<Child>& children) {
     static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    detail::check_key_type<Fk>();
     using Parent = [:std::meta::parent_of(Key):];
     using K = typename Col<Key>::V;
     std::vector<K> keys;
@@ -218,6 +227,7 @@ public:
   // 戻り値は親キー -> 子の一覧。
   template <std::meta::info Fk, class Parent> auto children(const std::vector<Parent>& parents) {
     static constexpr std::meta::info Key = find_attr(Fk, Attr::references)->target;
+    detail::check_key_type<Fk>();
     using Child = typename Col<Fk>::Model;
     using K = typename Col<Key>::V;
     std::vector<K> keys;
@@ -281,7 +291,7 @@ public:
   // 採番 id を返すため、子は 1 行ずつ挿入する。
   template <std::meta::info Fk> auto create_with(const detail::Referenced<Fk>& parent, std::vector<typename Col<Fk>::Model> children) {
     static constexpr std::meta::info Key = detail::referenced_key<Fk>();
-    static_assert(std::same_as<typename Col<Fk>::V, typename Col<Key>::V>, "the foreign key and the referenced member must have the same type");
+    detail::check_key_type<Fk>();
     std::pair<detail::Referenced<Fk>, std::vector<typename Col<Fk>::Model>> out;
     transaction([&] {
       out.first = insert(parent);
