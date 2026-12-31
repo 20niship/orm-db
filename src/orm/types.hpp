@@ -1,5 +1,6 @@
 // 標準ライブラリにない列の型。
 #pragma once
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <string>
@@ -46,6 +47,24 @@ public:
 
 private:
   std::int64_t raw_ = 0;
+};
+
+// 16 byte の UUID。DB とは "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (小文字) で受け渡す。
+struct Uuid {
+  std::array<std::uint8_t, 16> bytes{};
+
+  // ハイフン区切りの 36 文字だけを受け付ける (大文字も可)。
+  static Uuid parse(std::string_view s);
+  // 先頭 48 bit がミリ秒の時刻で、残りは std::random_device の乱数。
+  static Uuid v7();
+  std::string str() const;
+  friend auto operator<=>(const Uuid&, const Uuid&) = default;
+};
+
+// JSON の文字列。検証は DB に任せる (SQLite は CHECK (json_valid) を付ける)。
+struct Json {
+  std::string text;
+  bool operator==(const Json&) const = default;
 };
 
 } // namespace orm

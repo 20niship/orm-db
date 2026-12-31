@@ -29,6 +29,8 @@ struct Gen {
       case Type::decimal:
         if(sq) return "INTEGER"; // 10^scale 倍の整数
         return std::format("{}({}, {})", pg ? "NUMERIC" : "DECIMAL", c.precision, c.scale);
+      case Type::uuid: return sq ? "TEXT" : pg ? "UUID" : "CHAR(36)";
+      case Type::json: return sq ? "TEXT" : pg ? "JSONB" : "JSON";
       case Type::text: break;
     }
     if(c.max_len) return std::format("VARCHAR({})", c.max_len);
@@ -66,6 +68,8 @@ struct Gen {
 
   // 列の CHECK の条件式。不要なら空。
   std::string check_expr(const Column& c) const {
+    // PostgreSQL と MySQL は型が JSON を検証する。古い SQLite は json_valid(NULL) が 0 になる。
+    if(c.type == Type::json && d == Dialect::sqlite) return q(c.name) + " IS NULL OR json_valid(" + q(c.name) + ")";
     if(c.type != Type::enumeration) return {};
     std::string s = q(c.name) + " IN (";
     for(std::size_t i = 0; i < c.values.size(); ++i) {

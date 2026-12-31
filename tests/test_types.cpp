@@ -74,7 +74,54 @@ struct Total {
   Money total;
 };
 
+struct Doc {
+  [[= orm::primary_key]] orm::Uuid id;
+  std::optional<orm::Uuid> parent;
+  orm::Json body;
+  std::optional<orm::Json> extra;
+};
+
 } // namespace
+
+TEST_CASE("Uuid の parse と v7") {
+  const std::string text = "0190f5e0-7b3a-7cde-8f01-23456789abcd";
+  CHECK(orm::Uuid::parse(text).str() == text);
+  CHECK(orm::Uuid::parse("0190F5E0-7B3A-7CDE-8F01-23456789ABCD").str() == text);
+  for(const char* bad : {"", "0190f5e07b3a7cde8f0123456789abcd", "0190f5e0-7b3a-7cde-8f01-23456789abcg", "0190f5e0 7b3a-7cde-8f01-23456789abcd"}) CHECK_THROWS_AS(orm::Uuid::parse(bad), orm::Error);
+  const auto a = orm::Uuid::v7(), b = orm::Uuid::v7();
+  CHECK(a != b);
+  CHECK((a.bytes[6] >> 4) == 7);
+  CHECK((a.bytes[8] >> 6) == 2);
+}
+
+TEST_CASE("Uuid と Json は NULL を含めて往復し、不正な JSON は例外") {
+  const auto first = orm::Uuid::v7(), second = orm::Uuid::v7();
+  // PostgreSQL の JSONB と MySQL は表記を整えるので、整えた後の形で書く。
+  const orm::Json body{R"({"a": [1, "x?"]})"};
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      create<Doc>(db, backend.name);
+      CHECK(db.insert(Doc{first, {}, body, {}}).id == first);
+      db.insert(Doc{second, first, orm::Json{"[]"}, body});
+      const auto a = db.from<Doc>().where(col<^^Doc::id> == first).first();
+      REQUIRE(a.has_value());
+      CHECK(a->body == body);
+      CHECK_FALSE(a->parent.has_value());
+      CHECK_FALSE(a->extra.has_value());
+      const auto b = db.from<Doc>().where(col<^^Doc::parent> == first).first();
+      REQUIRE(b.has_value());
+      CHECK(b->id == second);
+      CHECK(b->extra == body);
+      for(const char* bad : {"", "{", "{'a': 1}"}) {
+        const Doc doc{orm::Uuid::v7(), {}, orm::Json{bad}, {}};
+        CHECK_THROWS_AS(db.insert(doc), orm::Error);
+      }
+      CHECK(db.from<Doc>().count() == 2);
+      test::drop_tables(db, {"Doc", "_orm_migrations"});
+    }
+  }
+}
 
 TEST_CASE("Decimal の文字列表現と桁あふれ") {
   CHECK(Money::parse("10.5").raw() == 1050);

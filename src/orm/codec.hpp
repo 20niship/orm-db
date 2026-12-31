@@ -12,7 +12,7 @@
 namespace orm {
 
 // 列の型。snapshot に数値で保存するので、追加は末尾にする。
-enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time, enumeration, decimal };
+enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time, enumeration, decimal, uuid, json };
 
 // 特殊化には type (列の型)、encode、decode を定義する。NULL (std::optional) は Codec の外で扱う。
 template <class T> struct Codec {
@@ -152,6 +152,18 @@ template <int P, int S> struct Codec<Decimal<P, S>> {
     if(auto* i = std::get_if<std::int64_t>(&v)) return Decimal<P, S>::from_raw(*i);
     return Decimal<P, S>::parse(detail::text_of(v));
   }
+};
+
+template <> struct Codec<Uuid> {
+  static constexpr Type type = Type::uuid;
+  static Value encode(const Uuid& v) { return v.str(); }
+  static Uuid decode(const Value& v) { return Uuid::parse(detail::text_of(v)); }
+};
+
+template <> struct Codec<Json> {
+  static constexpr Type type = Type::json;
+  static Value encode(const Json& v) { return v.text; }
+  static Json decode(const Value& v) { return {detail::text_of(v)}; }
 };
 
 template <class T> struct unwrap_optional {
