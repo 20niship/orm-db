@@ -348,7 +348,8 @@ cmake --build build && ctest --test-dir build
 | SQLite と MariaDB Connector/C の FetchContent | 成功 (テストは SQLite と MariaDB) |
 | 別テーブルの列、型違いの値、実行時文字列の生SQL | コンパイルエラーになる |
 | 本物の MySQL サーバー、libmysqlclient | 未検証 |
-| Linux、Windows | 未検証 |
+| Ubuntu 26.10 (CI、GCC 16.2、SQLite・PostgreSQL 18・MariaDB 11.8) | 成功 |
+| Windows | 未検証 |
 | 高負荷・長時間運用 | 未検証 |
 
 ### 本番投入の前に
