@@ -265,6 +265,31 @@ public:
     return run(f).affected;
   }
 
+  // ---- nested write ----
+  // 親を挿入し、子の Fk に親のキーを入れて (元の値は上書き) 挿入する。全体が 1 transaction。
+  // 採番 id を返すため、子は 1 行ずつ挿入する。
+  template <std::meta::info Fk> auto create_with(const detail::Referenced<Fk>& parent, std::vector<typename Col<Fk>::Model> children) {
+    static constexpr std::meta::info Key = detail::referenced_key<Fk>();
+    static_assert(std::same_as<typename Col<Fk>::V, typename Col<Key>::V>, "the foreign key and the referenced member must have the same type");
+    std::pair<detail::Referenced<Fk>, std::vector<typename Col<Fk>::Model>> out;
+    transaction([&] {
+      out.first = insert(parent);
+      // MySQL は DB が補完したキーを返せない。NULL のまま子を入れると親のない行になる。
+      if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable) {
+        if(!out.first.[:Key:]) throw Error("create_with: the referenced key of the parent is NULL");
+      }
+      out.second.clear();
+      for(auto child : children) {
+        if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable)
+          child.[:Fk:] = *(out.first.[:Key:]);
+        else
+          child.[:Fk:] = out.first.[:Key:];
+        out.second.push_back(insert(std::move(child)));
+      }
+    });
+    return out;
+  }
+
   // ---- transaction (入れ子は SAVEPOINT)。例外で rollback ----
   template <class F> void transaction(F&& body) { transaction(TxOptions{}, body); }
   // retries を指定すると body は複数回実行される。isolation と retries は一番外側でだけ指定できる。

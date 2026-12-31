@@ -213,3 +213,81 @@ TEST_CASE("文字列キーの関連は injection 文字列でも値として扱�
     }
   }
 }
+
+TEST_CASE("create_with は親のキーを子に入れて返し、子が持っていた FK は使わない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto other = db.insert(n::Author{0, "other@example.com"});
+      const std::string evil = "'); DROP TABLE \"rel_Author\"; --";
+      const auto [author, books] = db.create_with<^^n::Book::author_id>(n::Author{0, evil}, {n::Book{0, other.id, "first"}, n::Book{0, 0, evil}});
+      CHECK(author.id > other.id);
+      CHECK(author.email == evil);
+      REQUIRE(books.size() == 2);
+      for(auto& b : books) {
+        CHECK(b.id != 0);
+        CHECK(b.author_id == author.id);
+      }
+      CHECK(books[1].title == evil);
+      CHECK(db.from<n::Book>().where(col<^^n::Book::author_id> == author.id).count() == 2);
+      CHECK(db.from<n::Book>().where(col<^^n::Book::author_id> == other.id).count() == 0);
+      CHECK(db.from<n::Author>().count() == 2);
+
+      const auto [alone, none] = db.create_with<^^n::Book::author_id>(n::Author{0, "alone@example.com"}, {});
+      CHECK(alone.id != 0);
+      CHECK(none.empty());
+    }
+  }
+}
+
+TEST_CASE("create_with は子の失敗で親も rollback する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      // 3 件目が一意制約に違反する。
+      const std::vector<n::Book> duplicated{{0, 0, "a"}, {0, 0, "b"}, {0, 0, "a"}};
+      CHECK_THROWS_AS(db.create_with<^^n::Book::author_id>(n::Author{0, "a@example.com"}, duplicated), orm::UniqueViolation);
+      CHECK_FALSE(db.in_transaction());
+      CHECK(db.from<n::Author>().count() == 0);
+      CHECK(db.from<n::Book>().count() == 0);
+
+      // 親が重複すれば子は入らない。
+      db.insert(n::Author{0, "taken@example.com"});
+      CHECK_THROWS_AS(db.create_with<^^n::Book::author_id>(n::Author{0, "taken@example.com"}, {n::Book{0, 0, "a"}}), orm::UniqueViolation);
+      CHECK(db.from<n::Book>().count() == 0);
+
+      // 外側の transaction の中では、create_with の分だけが戻る。
+      db.transaction([&] {
+        db.insert(n::Author{0, "kept@example.com"});
+        CHECK_THROWS_AS(db.create_with<^^n::Book::author_id>(n::Author{0, "b@example.com"}, duplicated), orm::UniqueViolation);
+      });
+      CHECK(db.from<n::Author>().count() == 2);
+      CHECK(db.from<n::Book>().count() == 0);
+
+      // 外側が rollback すれば、成功した create_with も戻る。
+      CHECK_THROWS_AS(db.transaction([&] {
+        db.create_with<^^n::Book::author_id>(n::Author{0, "c@example.com"}, {n::Book{0, 0, "a"}});
+        throw orm::Error("abort");
+      }),
+                      orm::Error);
+      CHECK(db.from<n::Author>().count() == 2);
+      CHECK(db.from<n::Book>().count() == 0);
+    }
+  }
+}
+
+TEST_CASE("create_with は親の参照先が NULL なら例外にして何も残さない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      CHECK_THROWS_AS(db.create_with<^^n::Member::team_code>(n::Team{0, {}}, {n::Member{0, {}}}), orm::Error);
+      CHECK(db.from<n::Team>().count() == 0);
+      CHECK(db.from<n::Member>().count() == 0);
+      const auto [team, members] = db.create_with<^^n::Member::team_code>(n::Team{0, "red"}, {n::Member{0, {}}});
+      CHECK(members.at(0).team_code == "red");
+    }
+  }
+}
