@@ -4,7 +4,7 @@ C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (202
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK、既存 DB からの struct 生成 (pull)、baseline、drift、seed まで。残りは phase 6 で実装する。
+GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK、既存 DB からの struct 生成 (pull)、baseline、drift、seed、async まで。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | 多対多・nested write | ○ | ○ | ○ | 済 | `db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users)`、`db.create_with<^^Post::author_id>(user, posts)` | 中間テーブルと相手を `IN` で読む。親の採番 id を子の FK に入れる |
 | transaction と入れ子 | ○ | ○ | ○ | 済 | `db.transaction([&] { ... })` | 深さを数え、入れ子は `SAVEPOINT`。isolation と retry を指定できる |
 | 接続プール | ○ | ○ | ○ | 済 | `auto db = pool.acquire();` | mutex と condition\_variable。壊れた接続は捨てる。取得 timeout あり |
-| async | ○ | ○ | ○ | P6 | `co_await adb.run([](orm::Db& db) { ... })` | worker thread と `Pool` の上の coroutine |
+| async | ○ | ○ | ○ | 済 | `co_await adb.run([](orm::Db& db) { ... })` | worker thread と `Pool` の上の coroutine |
 | 生SQL | ○ | ○ | ○ | 済 | `db.query("SELECT ... WHERE id = ?", id)` | `consteval` の `Sql` 型。実行時文字列は `unsafe_sql` |
 | migration の生成と適用 | ○ | ○ | ○ (Alembic) | 済 | `app generate <name>`、`app apply` | 直前の snapshot との差分から SQL を生成 |
 | down migration | △ | ○ | ○ | 済 | `app rollback` | 生成時に `down.sql` も作る |
@@ -188,9 +188,11 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - MySQL は主キーの変更などで途中まで適用して失敗すると、外した FK が戻らないまま残る。手で直すまで参照整合性は保たれないので、本番の前に同じデータの複製で試す。
 - 削除した行の id は、採番の付け直し (主キー変更とその rollback) の後に再利用されうる。
 
-### async (P6)
+### async (済)
 
-固定数の worker thread が `Pool` から接続を取り、渡された関数を実行して coroutine を再開する。transaction は 1 つの関数内で完結させ、thread をまたがない。同時実行数は thread 数が上限で、cancel は対応しない。
+固定数の worker thread が `Pool` から接続を取り、渡された関数を実行して接続を返してから、coroutine を worker 上で再開する。transaction は 1 つの関数内で完結させ、thread をまたがない。同時実行数は thread 数が上限で、cancel は対応しない。
+
+`AsyncDb` の破棄は、投入済みの job と、その再開後に積まれた job がすべて終わるまで待つ。worker 自身から破棄した場合は自分を join せず、残りの job をその場で実行する。
 
 ### CMake で DB を切り替える (済)
 
@@ -353,7 +355,7 @@ auto s = db.query_as<Stat>("SELECT COUNT(*) AS n FROM \"User\" WHERE id > ?", 0)
 db.query(orm::unsafe_sql(built_sql), value);  // 実行時に組み立てる場合のみ
 ```
 
-### async (P6)
+### async
 
 ```cpp
 orm::AsyncDb adb(pool, 4);  // worker 4 本
@@ -363,6 +365,16 @@ orm::Task<std::vector<User>> load() {
 }
 auto users = orm::sync_wait(load());
 ```
+
+`#include "orm/async.hpp"` で使う。守ることは次のとおり。
+
+- `Pool` は `AsyncDb` より長生きさせ、`Pool` の factory は複数の thread から呼べるようにする。
+- `Task` は `co_await` か `sync_wait` に渡すまで実行しない。どちらも 1 回だけである。`fn` が参照で捕まえた変数は完了まで生かし、完了を待っている coroutine は破棄しない。
+- `Db&` は `fn` の中だけで使う。`fn` から `Task` や `Query` を返すとコンパイルエラーになる。`Db&` を指すポインタも返さない。
+- `co_await` の後の処理は worker で動く。長く止まる処理は、その間 worker を 1 本使う。
+- `sync_wait` は worker で呼ぶと `orm::Error` になる。
+- worker が接続の空きを待つ上限は 30 秒 (`AsyncDb` の第 3 引数) で、超えると `orm::Error` になる。`fn` の中で追加の接続を `pool.acquire()` すると、この上限が効かず止まりうる。
+- 中断せずに終わる `Task` を 1 つの coroutine で大量に (100 万回など) 待つと、最適化なし (`-O0`) では stack を使い切る。
 
 ### migration の CLI
 
@@ -414,7 +426,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 21 件、うち doctest 102 ケース)。phase 5 は CI (本物の MySQL 8.4、Linux) では未確認である。phase 4 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 115 ケース)。phase 5 と 6 は CI (本物の MySQL 8.4、Linux) では未確認である。phase 4 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -435,6 +447,7 @@ cmake --build build && ctest --test-dir build
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
+| async の例外伝播、破棄時の未完了 job、pool の枯渇、worker からの破棄 | 3 DB と ASan + UBSan で成功 (macOS)。ThreadSanitizer は未確認 |
 | テスト戦略の T-1〜T-25 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
 | `pull` (出力をコンパイルして実行)、`baseline`、`drift`、`seed` の失敗経路 | 3 DB で成功 (macOS。MySQL は MariaDB) |
 | `rollback`、主キーの変更、循環 FK、MySQL の insert の読み直し | 3 DB で成功 (macOS。MySQL は MariaDB) |
@@ -530,7 +543,7 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 済 |
 | T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 済 |
 | T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 済 |
-| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 未 |
+| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 一部 (TSan は CI で未確認) |
 | T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse、`Uuid` / `Decimal` / 日時の parse に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 未 |
 | T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 未 |
 
@@ -538,7 +551,7 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装して CI で確認した。phase 5 は実装し、macOS の 3 DB で確認した。phase 6 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装して CI で確認した。phase 5 と 6 は実装し、macOS の 3 DB で確認した。phase 6 の ThreadSanitizer は CI の Linux job で未確認である。phase 7 は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -673,7 +686,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | `orm` | `QueryEvent`, `TxOptions`, `Isolation` | ログと transaction 設定 | 済 | `db.on_query`、`db.transaction(opts, fn)` | `Db` で時間を測る |
 | `orm` | `Db` | CRUD、relation、transaction | 済 | `orm::Db db(orm::sqlite(path));` | `Driver` を 1 つ所有 |
 | `orm` | `Pool` (`Return`, `Handle`) | 接続プール | 済 | `pool.acquire()` | `unique_ptr` の deleter で返却 |
-| `orm` | `Executor`, `AsyncDb`, `Task<R>` | async | P6 | `co_await adb.run(fn)` | job queue と coroutine の再開 |
+| `orm` | `Executor`, `AsyncDb`, `Task<R>` | async | 済 | `co_await adb.run(fn)` | job queue と coroutine の再開 |
 | `orm::migrate` | `Plan` | 生成 SQL と破壊的変更の一覧 | 済 | `diff(old, now, dialect)`、`down_diff(...)` | up と down の両方向に使う |
 | `orm::migrate` | `DdlDialect` と `SqliteDdl`, `PostgresDdl`, `MysqlDdl` | DDL 生成 | 済 | 直接は使わない | `ddl_for(dialect)` で選ぶ |
 | `orm::migrate` | `apply`、`rollback`、`Session` | 適用と履歴 | 済 | `apply(db, dir)`、`rollback(db, dir)` | 履歴テーブルと advisory lock |
@@ -718,8 +731,8 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   │   ├── db.cpp               # db.hpp から分離: 済
 │   │   ├── pool.hpp             # Pool: 済
 │   │   ├── pool.cpp             # db.hpp から分割: 済
-│   │   ├── async.hpp            # AsyncDb: 新規 (6)
-│   │   ├── async.cpp            # 新規 (6)
+│   │   ├── async.hpp            # AsyncDb, Task, Executor: 済 (6)
+│   │   ├── async.cpp            # 済 (6)
 │   │   ├── migrate.hpp          # 公開 API と include: 済 (4)
 │   │   ├── migrate/
 │   │   │   ├── diff.hpp         # 差分計算: 済 (4)
@@ -782,7 +795,7 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   ├── test_migration_safety.cpp # 済 (4)
 │   ├── fixtures/migrations/     # phase 3 の版が生成した migration: 済 (4)
 │   ├── test_introspect.cpp      # 済 (5)
-│   ├── test_async.cpp           # 新規 (6)
+│   ├── test_async.cpp           # 済 (6)
 │   ├── compile_fail/
 │   │   ├── models.hpp           # 共通のモデル: 済 (0)
 │   │   └── *.cpp                # コンパイルエラーの確認: 済 (0)
