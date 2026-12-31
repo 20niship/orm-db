@@ -57,6 +57,8 @@ struct Driver {
   virtual bool ok() const { return true; }
   // 1 文で bind できる値の数の上限。
   virtual std::size_t max_params() const { return 65535; }
+  // MySQL の upsert で挿入しようとした行を別名で参照する (8.0.19 以降)。false なら VALUES(col)。
+  virtual bool upsert_row_alias() const { return false; }
 };
 
 std::string quote_ident(Dialect d, std::string_view name);

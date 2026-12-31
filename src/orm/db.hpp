@@ -157,6 +157,26 @@ template <class T> T read_row(const std::vector<Value>& row) {
 
 class Db;
 
+// upsert の指定。on_conflict<...>() の update<...>() か do_nothing() で作る。
+template <class T> struct Conflict {
+  std::vector<const char*> target, update; // update が空なら何もしない
+};
+template <class T> struct OnConflict {
+  std::vector<const char*> target;
+  // 衝突した行の指定した列を、挿入しようとした値で上書きする。
+  template <std::meta::info... M> Conflict<T> update() const {
+    static_assert(sizeof...(M) > 0, "update<>() needs at least one column");
+    static_assert((std::same_as<typename Col<M>::Model, T> && ...), "update<>() columns must belong to the on_conflict<>() table");
+    return {target, {Col<M>::name...}};
+  }
+  Conflict<T> do_nothing() const { return {target, {}}; }
+};
+// 衝突を判定する unique な列。MySQL はこの指定を使えず、どの unique key の衝突でも発火する。
+template <std::meta::info M, std::meta::info... Ms> OnConflict<typename Col<M>::Model> on_conflict() {
+  static_assert((std::same_as<typename Col<Ms>::Model, typename Col<M>::Model> && ...), "on_conflict<>() columns must belong to one table");
+  return {{Col<M>::name, Col<Ms>::name...}};
+}
+
 // on_query に渡す 1 文の実行結果。bind 値は秘密情報を含みうるので持たない。
 struct QueryEvent {
   std::string_view sql; // hook の中でだけ有効
@@ -292,6 +312,17 @@ public:
     });
   }
 
+  // 挿入し、一意制約に衝突したら更新するか何もしない。
+  template <class T> void upsert(const T& row, const Conflict<T>& conflict) {
+    std::vector<const char*> cols;
+    std::vector<Value> values;
+    insert_values(row, cols, values);
+    if(cols.empty()) throw Error("upsert() needs at least one value");
+    Frag f = insert_frag(table_name<T>, cols, values);
+    add_on_conflict(f, table_name<T>, conflict.target, conflict.update);
+    run(f);
+  }
+
   // 主キーが一致する行を上書きする。戻り値は影響行数。
   template <class T> std::int64_t save(const T& row) {
     Frag set, where;
@@ -388,6 +419,7 @@ private:
   // values は cols.size() 個ごとに 1 行。cols が空なら全列が DEFAULT の 1 行。
   Frag insert_frag(const char* table, const std::vector<const char*>& cols, const std::vector<Value>& values) const;
   static std::size_t byte_size(const std::vector<Value>& values);
+  void add_on_conflict(Frag& f, const char* table, const std::vector<const char*>& target, const std::vector<const char*>& update) const;
 
   template <class... A> Rows raw(std::string_view sql, const A&... args) {
     const std::vector<Value> params{make_value(args)...};

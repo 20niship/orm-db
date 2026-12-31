@@ -70,4 +70,28 @@ std::size_t Db::byte_size(const std::vector<Value>& values) {
   return n;
 }
 
+void Db::add_on_conflict(Frag& f, const char* table, const std::vector<const char*>& target, const std::vector<const char*>& update) const {
+  if(dialect() != Dialect::mysql) {
+    for(std::size_t i = 0; i < target.size(); ++i) f.add(i ? ", " : " ON CONFLICT (").id(target[i]);
+    f.add(update.empty() ? ") DO NOTHING" : ") DO UPDATE SET ");
+    for(std::size_t i = 0; i < update.size(); ++i) f.add(i ? ", " : "").id(update[i]).add(" = excluded.").id(update[i]);
+    return;
+  }
+  if(update.empty()) { // INSERT IGNORE は他のエラーも無視するので使わない。
+    f.add(" ON DUPLICATE KEY UPDATE ").id(target.at(0)).add(" = ").id(target.at(0));
+    return;
+  }
+  const bool alias = driver_->upsert_row_alias();
+  const std::string row = std::string(table) == "orm_new" ? "orm_new_row" : "orm_new";
+  if(alias) f.add(" AS ").id(row);
+  f.add(" ON DUPLICATE KEY UPDATE ");
+  for(std::size_t i = 0; i < update.size(); ++i) {
+    f.add(i ? ", " : "").id(update[i]).add(" = ");
+    if(alias)
+      f.id(row).add(".").id(update[i]);
+    else
+      f.add("VALUES(").id(update[i]).add(")");
+  }
+}
+
 } // namespace orm

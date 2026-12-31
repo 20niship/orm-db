@@ -24,6 +24,7 @@ public:
 
   Dialect dialect() const override { return Dialect::mysql; }
   bool ok() const override { return !broken_; }
+  bool upsert_row_alias() const override { return !mariadb_ && mysql_get_server_version(conn_) >= 80019; }
 
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
@@ -40,7 +41,7 @@ private:
   Rows prepared(std::string_view sql, std::span<const Value> params);
 
   MYSQL* conn_;
-  bool broken_ = false;
+  bool broken_ = false, mariadb_ = false;
 };
 
 std::unique_ptr<Driver> mysql(const MysqlConfig& config);

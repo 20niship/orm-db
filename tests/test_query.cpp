@@ -106,3 +106,28 @@ TEST_CASE("insert_many は複数行 VALUES を bind 上限で分割し、1 trans
     }
   }
 }
+
+TEST_CASE("upsert は衝突した行を更新するか、何もしない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto by_email = orm::on_conflict<^^Author::email>();
+      const auto one = [&] { return db.from<Author>().where(col<^^Author::email> == "a@example.com").first().value(); };
+
+      db.upsert(Author{0, "a@example.com", "first", Role::member}, by_email.update<^^Author::name>());
+      const auto id = one().id;
+      db.upsert(Author{0, "a@example.com", "second", Role::admin}, by_email.update<^^Author::name>());
+      CHECK(one().id == id);
+      CHECK(one().name == "second");
+      CHECK(one().role == Role::member); // 指定していない列は変えない
+      db.upsert(Author{0, "a@example.com", "third", Role::admin}, by_email.update<^^Author::name, ^^Author::role>());
+      CHECK(one().role == Role::admin);
+      db.upsert(Author{0, "a@example.com", "ignored", Role::member}, by_email.do_nothing());
+      CHECK(one().name == "third");
+      CHECK(db.from<Author>().count() == 1);
+      // 衝突以外のエラーは無視しない。
+      CHECK_THROWS_AS(db.upsert(Article{0, id + 100, "x", 0}, orm::on_conflict<^^Article::id>().do_nothing()), orm::ForeignKeyViolation);
+    }
+  }
+}
