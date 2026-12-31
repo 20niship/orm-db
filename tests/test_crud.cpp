@@ -68,6 +68,8 @@ TEST_CASE("型の往復と relation の読み込み") {
       CHECK(posts[0].raw == bytes);
       CHECK(posts[1].raw.empty());
       CHECK(posts[1].score == -2.25);
+      // bind 値のあるクエリ (MySQL では prepared statement) でも同じ値を読む。
+      CHECK(db.from<Post>().where(col<^^Post::id> == posts[1].id).first()->score == -2.25);
       CHECK(db.from<Post>().where(col<^^Post::body>.is_null()).count() == 1);
       CHECK(db.parents<^^Post::author_id>(posts).at(b.id).name == "bob");
       CHECK(db.children<^^Post::author_id>(std::vector{a, b}).at(a.id).size() == 2);

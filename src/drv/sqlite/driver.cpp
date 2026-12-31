@@ -6,7 +6,7 @@ SqliteDriver::SqliteDriver(const std::string& path) {
   if(sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
     const std::string msg = db_ ? sqlite3_errmsg(db_) : "out of memory";
     sqlite3_close(db_);
-    throw Error("sqlite open: " + msg);
+    throw ConnectionError("sqlite open: " + msg);
   }
   sqlite3_busy_timeout(db_, 5000);
   // constructor が例外を投げると destructor は呼ばれないので、ここで閉じる。
@@ -23,14 +23,42 @@ SqliteDriver::~SqliteDriver() {
   sqlite3_close_v2(db_);
 }
 
+void SqliteDriver::set_statement_timeout(std::chrono::milliseconds timeout) {
+  timeout_ = timeout;
+  if(timeout.count() == 0) {
+    sqlite3_progress_handler(db_, 0, nullptr, nullptr);
+    return;
+  }
+  // 1000 命令ごとに期限を調べる。lock 待ち (busy_timeout) の時間は中断できない。
+  sqlite3_progress_handler(db_, 1000, [](void* self) -> int { return std::chrono::steady_clock::now() > static_cast<SqliteDriver*>(self)->deadline_; }, this);
+}
+
 void SqliteDriver::check(int rc) const {
-  if(rc != SQLITE_OK) throw Error(std::string("sqlite: ") + sqlite3_errmsg(db_));
+  if(rc != SQLITE_OK) fail();
+}
+
+[[noreturn]] void SqliteDriver::fail() const {
+  const std::string msg = std::string("sqlite: ") + sqlite3_errmsg(db_);
+  switch(sqlite3_extended_errcode(db_)) {
+    case SQLITE_CONSTRAINT_UNIQUE:
+    case SQLITE_CONSTRAINT_PRIMARYKEY:
+    case SQLITE_CONSTRAINT_ROWID: throw UniqueViolation(msg);
+    case SQLITE_CONSTRAINT_FOREIGNKEY: throw ForeignKeyViolation(msg);
+    case SQLITE_CONSTRAINT_TRIGGER: // ON DELETE RESTRICT は trigger として実装されている
+      if(msg.ends_with("FOREIGN KEY constraint failed")) throw ForeignKeyViolation(msg);
+      break;
+  }
+  const int primary = sqlite3_errcode(db_) & 0xff;
+  if(primary == SQLITE_BUSY || primary == SQLITE_LOCKED) throw SerializationFailure(msg);
+  throw Error(msg);
 }
 
 Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
+  // SQLite は NUL より後ろを読まないので、黙って切り詰めないように拒否する。
+  if(sql.find('\0') != std::string_view::npos) throw Error("sqlite: SQL cannot contain NUL");
   sqlite3_stmt* raw = nullptr;
   const char* tail = nullptr;
-  check(sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &raw, &tail));
+  check(sqlite3_prepare_v2(db_, sql.data(), detail::int_length(sql.size()), &raw, &tail));
   const Stmt st(raw);
   if(!raw) throw Error("sqlite: empty statement");
   // 2 文目 (stacked query) は黙って捨てず拒否する。
@@ -40,7 +68,7 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
   if(rc_tail != SQLITE_OK || next) throw Error("sqlite: only one statement per call");
   if(sqlite3_bind_parameter_count(raw) != static_cast<int>(params.size())) throw Error("sqlite: parameter count mismatch");
 
-  for(int i = 0; i < static_cast<int>(params.size()); ++i) {
+  for(int i = 0; i < detail::int_length(params.size()); ++i) {
     const Value& v = params[i];
     int rc;
     if(auto* n = std::get_if<std::int64_t>(&v))
@@ -58,6 +86,7 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
     check(rc);
   }
 
+  if(timeout_.count() != 0) deadline_ = std::chrono::steady_clock::now() + timeout_;
   Rows out;
   const int n = sqlite3_column_count(raw);
   for(int i = 0; i < n; ++i) out.columns.emplace_back(sqlite3_column_name(raw, i));

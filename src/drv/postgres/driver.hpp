@@ -16,6 +16,8 @@ public:
   Dialect dialect() const override { return Dialect::postgres; }
   bool ok() const override { return PQstatus(conn_) == CONNECTION_OK; }
 
+  void set_statement_timeout(std::chrono::milliseconds timeout) override { exec("SET statement_timeout = " + std::to_string(timeout.count())); }
+
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:

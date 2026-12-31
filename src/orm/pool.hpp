@@ -20,8 +20,11 @@ public:
   Pool(Factory factory, std::size_t max) : factory_(std::move(factory)), max_(max) {}
 
   Handle acquire();
+  // 空きができないまま timeout が過ぎたら Error。接続の作成にかかる時間は含まない。
+  Handle acquire(std::chrono::milliseconds timeout);
 
 private:
+  Handle take(std::unique_lock<std::mutex> lock);
   void release(Db* raw);
   Factory factory_;
   std::size_t max_, open_ = 0;

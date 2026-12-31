@@ -1,151 +1,14 @@
 // 型付きクエリ、CRUD、relation、transaction、生SQL、接続プール。
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <map>
+#include <thread>
 
-#include "orm/schema.hpp"
+#include "orm/expr.hpp"
 
 namespace orm {
-
-// SQL 断片。識別子は方言ごとに quote し、値は必ず bind する。
-struct Ident {
-  std::string name;
-};
-struct Frag {
-  std::vector<std::variant<std::string, Ident, Value>> parts;
-  Frag& add(std::string s) {
-    parts.emplace_back(std::move(s));
-    return *this;
-  }
-  Frag& id(std::string s) {
-    parts.emplace_back(Ident{std::move(s)});
-    return *this;
-  }
-  Frag& val(Value v) {
-    parts.emplace_back(std::move(v));
-    return *this;
-  }
-  Frag& add(const Frag& f) {
-    parts.insert(parts.end(), f.parts.begin(), f.parts.end());
-    return *this;
-  }
-  void render(Dialect d, std::string& sql, std::vector<Value>& params) const;
-};
-
-// T のテーブルにだけ使える条件式。別テーブルの列を where に渡すとコンパイルエラー。
-template <class T> struct Expr {
-  Frag f;
-  friend Expr operator&&(const Expr& a, const Expr& b) { return join(a, " AND ", b); }
-  friend Expr operator||(const Expr& a, const Expr& b) { return join(a, " OR ", b); }
-  friend Expr operator!(const Expr& a) {
-    Expr r;
-    r.f.add("(NOT ").add(a.f).add(")");
-    return r;
-  }
-  static Expr join(const Expr& a, const char* op, const Expr& b) {
-    Expr r;
-    r.f.add("(").add(a.f).add(op).add(b.f).add(")");
-    return r;
-  }
-};
-
-template <class T> struct Order {
-  std::string column;
-  bool desc;
-};
-template <class T> struct Assign {
-  std::string column;
-  Value value;
-};
-
-namespace detail {
-// 暗黙変換で値が変わる組み合わせ (1.5 -> 1、int64 -> int32、2 -> true)。整数リテラル (int) は許す。
-template <class A, class V>
-concept lossy = std::is_arithmetic_v<A> && std::is_arithmetic_v<V> &&
-                ((std::is_floating_point_v<A> && std::is_integral_v<V>) || (std::is_same_v<V, bool> && !std::is_same_v<A, bool>) ||
-                 (std::is_integral_v<A> && std::is_integral_v<V> && std::numeric_limits<A>::digits > std::max(std::numeric_limits<V>::digits, std::numeric_limits<int>::digits)));
-} // namespace detail
-
-template <std::meta::info M> struct Col {
-  using Model = [:std::meta::parent_of(M):];
-  using Field = [:std::meta::type_of(M):];
-  using V = typename unwrap_optional<Field>::type;
-  static constexpr const char* name = column_name_of(M);
-
-  static Expr<Model> cmp(const char* op, const V& v) {
-    Expr<Model> e;
-    e.f.id(name).add(op).val(to_value(v));
-    return e;
-  }
-  Expr<Model> operator==(const V& v) const { return cmp(" = ", v); }
-  Expr<Model> operator!=(const V& v) const { return cmp(" <> ", v); }
-  Expr<Model> operator<(const V& v) const { return cmp(" < ", v); }
-  Expr<Model> operator<=(const V& v) const { return cmp(" <= ", v); }
-  Expr<Model> operator>(const V& v) const { return cmp(" > ", v); }
-  Expr<Model> operator>=(const V& v) const { return cmp(" >= ", v); }
-  template <detail::lossy<V> A> Expr<Model> operator==(A) const = delete;
-  template <detail::lossy<V> A> Expr<Model> operator!=(A) const = delete;
-  template <detail::lossy<V> A> Expr<Model> operator<(A) const = delete;
-  template <detail::lossy<V> A> Expr<Model> operator<=(A) const = delete;
-  template <detail::lossy<V> A> Expr<Model> operator>(A) const = delete;
-  template <detail::lossy<V> A> Expr<Model> operator>=(A) const = delete;
-
-  Expr<Model> in(const std::vector<V>& values) const {
-    Expr<Model> e;
-    if(values.empty()) {
-      e.f.add("1 = 0");
-      return e;
-    }
-    e.f.id(name).add(" IN (");
-    for(std::size_t i = 0; i < values.size(); ++i) e.f.add(i ? ", " : "").val(to_value(values[i]));
-    e.f.add(")");
-    return e;
-  }
-  // like はパターンをそのまま使う。ユーザー入力の部分一致には contains/starts_with を使う。
-  Expr<Model> like(std::string pattern) const
-    requires std::same_as<V, std::string>
-  {
-    return cmp(" LIKE ", pattern);
-  }
-  Expr<Model> contains(std::string_view s) const
-    requires std::same_as<V, std::string>
-  {
-    return escaped_like("%" + escape(s) + "%");
-  }
-  Expr<Model> starts_with(std::string_view s) const
-    requires std::same_as<V, std::string>
-  {
-    return escaped_like(escape(s) + "%");
-  }
-  Expr<Model> is_null() const
-    requires unwrap_optional<Field>::nullable
-  {
-    Expr<Model> e;
-    e.f.id(name).add(" IS NULL");
-    return e;
-  }
-  Order<Model> asc() const { return {name, false}; }
-  Order<Model> desc() const { return {name, true}; }
-  Assign<Model> set(const Field& v) const { return {name, to_value(v)}; }
-  template <detail::lossy<V> A> Assign<Model> set(A) const = delete;
-
-private:
-  static std::string escape(std::string_view s) {
-    std::string out;
-    for(char c : s) {
-      if(c == '%' || c == '_' || c == '!') out += '!';
-      out += c;
-    }
-    return out;
-  }
-  static Expr<Model> escaped_like(std::string pattern) {
-    Expr<Model> e = cmp(" LIKE ", pattern);
-    e.f.add(" ESCAPE '!'");
-    return e;
-  }
-};
-template <std::meta::info M> inline constexpr Col<M> col{};
 
 namespace detail {
 template <class T> Frag column_list() {
@@ -153,7 +16,7 @@ template <class T> Frag column_list() {
   bool first = true;
   template for(constexpr auto m : members<T>()) {
     static constexpr const char* n = column_name_of(m);
-    f.add(first ? "" : ", ").id(n);
+    f.add(first ? "" : ", ").column(table_name<T>, n);
     first = false;
   }
   return f;
@@ -170,56 +33,41 @@ template <class T> T read_row(const std::vector<Value>& row) {
 } // namespace detail
 
 class Db;
+template <class T, class... J> class Query;
 
-template <class T> class Query {
-public:
-  explicit Query(Db& db) : db_(db) {}
-  Query& where(const Expr<T>& e) {
-    where_ = where_ ? (*where_ && e) : e;
-    return *this;
-  }
-  Query& order_by(Order<T> o) {
-    order_.push_back(std::move(o));
-    return *this;
-  }
-  Query& limit(std::int64_t n) {
-    limit_ = non_negative(n);
-    return *this;
-  }
-  Query& offset(std::int64_t n) {
-    offset_ = non_negative(n);
-    return *this;
-  }
-  // where なしの update/remove は .all() を明示しないと失敗する。
-  Query& all_rows() {
-    all_ = true;
-    return *this;
-  }
+// default_ は DB の既定 (PostgreSQL は read committed、MySQL は repeatable read)。SQLite は常に serializable。
+enum class Isolation { default_, read_committed, repeatable_read, serializable };
+struct TxOptions {
+  Isolation isolation = Isolation::default_;
+  int retries = 0; // SerializationFailure のときに全体をやり直す回数
+};
 
-  std::vector<T> all();
-  std::optional<T> first();
-  std::int64_t count();
-  template <class... A> std::int64_t update(const A&... assigns);
-  std::int64_t remove();
+// upsert の指定。on_conflict<...>() の update<...>() か do_nothing() で作る。
+template <class T> struct Conflict {
+  std::vector<const char*> target, update; // update が空なら何もしない
+};
+template <class T> struct OnConflict {
+  std::vector<const char*> target;
+  // 衝突した行の指定した列を、挿入しようとした値で上書きする。
+  template <std::meta::info... M> Conflict<T> update() const {
+    static_assert(sizeof...(M) > 0, "update<>() needs at least one column");
+    static_assert((std::same_as<typename Col<M>::Model, T> && ...), "update<>() columns must belong to the on_conflict<>() table");
+    return {target, {Col<M>::name...}};
+  }
+  Conflict<T> do_nothing() const { return {target, {}}; }
+};
+// 衝突を判定する unique な列。MySQL はこの指定を使えず、どの unique key の衝突でも発火する。
+template <std::meta::info M, std::meta::info... Ms> OnConflict<typename Col<M>::Model> on_conflict() {
+  static_assert((std::same_as<typename Col<Ms>::Model, typename Col<M>::Model> && ...), "on_conflict<>() columns must belong to one table");
+  return {{Col<M>::name, Col<Ms>::name...}};
+}
 
-private:
-  static std::int64_t non_negative(std::int64_t n) {
-    if(n < 0) throw Error("limit/offset must not be negative");
-    return n;
-  }
-  void add_where(Frag& f) const {
-    if(where_) f.add(" WHERE ").add(where_->f);
-  }
-  void require_where() const {
-    if(!where_ && !all_) throw Error("update/remove without where(); call all_rows() if intended");
-    // order_by/limit を無視して全件書き換えるのを防ぐ。
-    if(limit_ || offset_ || !order_.empty()) throw Error("update/remove does not support order_by/limit/offset");
-  }
-  Db& db_;
-  std::optional<Expr<T>> where_;
-  std::vector<Order<T>> order_;
-  std::optional<std::int64_t> limit_, offset_;
-  bool all_ = false;
+// on_query に渡す 1 文の実行結果。bind 値は秘密情報を含みうるので持たない。
+struct QueryEvent {
+  std::string_view sql; // hook の中でだけ有効
+  std::chrono::nanoseconds elapsed;
+  std::int64_t rows; // 返した行数。行を返さない文は影響行数
+  bool failed;
 };
 
 class Db {
@@ -230,8 +78,8 @@ public:
   Dialect dialect() const { return driver_->dialect(); }
   bool healthy() const { return depth_ == 0 && driver_->ok(); }
   bool in_transaction() const { return depth_ > 0; }
-  // SQL 文だけを渡す。bind 値は秘密情報を含みうるので渡さない。
-  std::function<void(std::string_view)> log;
+  // 実行した文ごとに呼ぶ (失敗した文も)。hook が投げた例外は捨てる。
+  std::function<void(const QueryEvent&)> on_query;
 
   Rows run(std::string_view sql, std::span<const Value> params = {});
   Rows run(const Frag& f);
@@ -246,32 +94,16 @@ public:
 
   // 挿入して、DB が採番・補完した値を含む行を返す (MySQL は自動採番 id のみ補完)。
   template <class T> T insert(T row) {
-    Frag cols, vals;
-    bool first = true, id_omitted = false;
-    template for(constexpr auto m : members<T>()) {
-      using F = [:std::meta::type_of(m):];
-      static constexpr auto c = detail::describe(m);
-      bool omit = false;
-      if constexpr(c.auto_inc) omit = id_omitted = row.[:m:] == 0;
-      if constexpr(unwrap_optional<F>::nullable) omit = omit || (c.def[0] != '\0' && !row.[:m:]);
-      if(!omit) {
-        cols.add(first ? "" : ", ").id(c.name);
-        vals.add(first ? "" : ", ").val(to_value(row.[:m:]));
-        first = false;
-      }
-    }
-    Frag f;
-    f.add("INSERT INTO ").id(table_name<T>);
-    if(first)
-      f.add(dialect() == Dialect::mysql ? " () VALUES ()" : " DEFAULT VALUES");
-    else
-      f.add(" (").add(cols).add(") VALUES (").add(vals).add(")");
+    std::vector<const char*> cols;
+    std::vector<Value> values;
+    insert_values(row, cols, values);
+    Frag f = insert_frag(table_name<T>, cols, values);
     if(dialect() == Dialect::mysql) {
       Rows r = run(f);
       template for(constexpr auto m : members<T>()) {
         static constexpr auto c = detail::describe(m);
         if constexpr(c.auto_inc)
-          if(id_omitted) row.[:m:] = static_cast<typename[:std::meta::type_of(m):]>(r.last_id);
+          if(row.[:m:] == 0) row.[:m:] = static_cast<typename[:std::meta::type_of(m):]>(r.last_id);
       }
       return row;
     }
@@ -279,10 +111,50 @@ public:
     return detail::read_row<T>(run(f).rows.at(0));
   }
 
+  // 複数行の VALUES でまとめて挿入する。全体が 1 transaction。
   template <class T> void insert_many(const std::vector<T>& rows) {
+    if(rows.empty()) return;
+    // MySQL の max_allowed_packet を超えないように、文字列と Blob の量でも分割する。
+    constexpr std::size_t max_bytes = 4 << 20;
     transaction([&] {
-      for(auto& r : rows) insert(r);
+      std::vector<const char*> cols, next_cols;
+      std::vector<Value> values, next;
+      std::size_t bytes = 0;
+      const auto flush = [&] {
+        if(values.empty()) return;
+        run(insert_frag(table_name<T>, cols, values));
+        values.clear();
+        bytes = 0;
+      };
+      for(const auto& row : rows) {
+        next_cols.clear();
+        next.clear();
+        insert_values(row, next_cols, next);
+        if(next_cols.empty()) { // 全列を省く行は VALUES に並べられない
+          flush();
+          run(insert_frag(table_name<T>, next_cols, next));
+          continue;
+        }
+        const std::size_t size = byte_size(next);
+        // 自動採番や DEFAULT で省く列が変わる行は、別の文にする。
+        if(next_cols != cols || values.size() + next.size() > driver_->max_params() || bytes + size > max_bytes) flush();
+        cols = next_cols;
+        values.insert(values.end(), next.begin(), next.end());
+        bytes += size;
+      }
+      flush();
     });
+  }
+
+  // 挿入し、一意制約に衝突したら更新するか何もしない。
+  template <class T> void upsert(const T& row, const Conflict<T>& conflict) {
+    std::vector<const char*> cols;
+    std::vector<Value> values;
+    insert_values(row, cols, values);
+    if(cols.empty()) throw Error("upsert() needs at least one value");
+    Frag f = insert_frag(table_name<T>, cols, values);
+    add_on_conflict(f, table_name<T>, conflict.target, conflict.update);
+    run(f);
   }
 
   // 主キーが一致する行を上書きする。戻り値は影響行数。
@@ -341,29 +213,58 @@ public:
   }
 
   // ---- transaction (入れ子は SAVEPOINT)。例外で rollback ----
-  template <class F> void transaction(F&& body) {
-    const std::string sp = "orm_sp_" + std::to_string(depth_);
-    const bool outer = depth_ == 0;
-    run(outer ? (dialect() == Dialect::sqlite ? "BEGIN IMMEDIATE" : "BEGIN") : "SAVEPOINT " + sp);
-    ++depth_;
-    try {
-      body();
-      run(outer ? std::string("COMMIT") : "RELEASE SAVEPOINT " + sp);
-      --depth_;
-    } catch(...) {
-      --depth_;
+  template <class F> void transaction(F&& body) { transaction(TxOptions{}, body); }
+  // retries を指定すると body は複数回実行される。isolation と retries は一番外側でだけ指定できる。
+  template <class F> void transaction(const TxOptions& options, F&& body) {
+    if(depth_ > 0 && (options.isolation != Isolation::default_ || options.retries != 0)) throw Error("isolation/retries can only be set on the outermost transaction");
+    for(int attempt = 1;; ++attempt) {
       try {
-        run(outer ? std::string("ROLLBACK") : "ROLLBACK TO SAVEPOINT " + sp);
-        if(!outer) run("RELEASE SAVEPOINT " + sp);
-      } catch(const Error&) {
-        // 元の例外を優先する。壊れた接続は Pool が破棄する。
-        if(outer) ++depth_;
+        begin(options.isolation);
+        try {
+          body();
+          commit();
+        } catch(...) {
+          rollback();
+          throw;
+        }
+        return;
+      } catch(const SerializationFailure&) {
+        if(attempt > options.retries || depth_ != 0) throw;
       }
-      throw;
+      std::this_thread::sleep_for(std::chrono::milliseconds(attempt * 5));
     }
   }
 
+  // 1 文の実行時間の上限。0 で解除。超えた文は Error になる。transaction の外で呼ぶ。
+  void set_statement_timeout(std::chrono::milliseconds timeout);
+
 private:
+  friend class Pool;
+  Rows exec(std::string_view sql, std::span<const Value> params);
+  std::string savepoint() const { return "orm_sp_" + std::to_string(depth_); }
+  void begin(Isolation isolation);
+  void commit();
+  void rollback();
+
+  // INSERT する列と値。0 の自動採番と、DEFAULT を持つ列の nullopt は省く。
+  template <class T> static void insert_values(const T& row, std::vector<const char*>& cols, std::vector<Value>& values) {
+    template for(constexpr auto m : members<T>()) {
+      using F = [:std::meta::type_of(m):];
+      static constexpr auto c = detail::describe(m);
+      bool omit = false;
+      if constexpr(c.auto_inc) omit = row.[:m:] == 0;
+      if constexpr(unwrap_optional<F>::nullable) omit = omit || (c.def[0] != '\0' && !row.[:m:]);
+      if(!omit) {
+        cols.push_back(c.name);
+        values.push_back(to_value(row.[:m:]));
+      }
+    }
+  }
+  // values は cols.size() 個ごとに 1 行。cols が空なら全列が DEFAULT の 1 行。
+  Frag insert_frag(const char* table, const std::vector<const char*>& cols, const std::vector<Value>& values) const;
+  static std::size_t byte_size(const std::vector<Value>& values);
+  void add_on_conflict(Frag& f, const char* table, const std::vector<const char*>& target, const std::vector<const char*>& update) const;
+
   template <class... A> Rows raw(std::string_view sql, const A&... args) {
     const std::vector<Value> params{make_value(args)...};
     return run(sql, params);
@@ -402,60 +303,10 @@ private:
 
   std::unique_ptr<Driver> driver_;
   int depth_ = 0;
+  std::chrono::milliseconds timeout_{0};
 };
-
-template <class T> std::vector<T> Query<T>::all() {
-  Frag f;
-  f.add("SELECT ").add(detail::column_list<T>()).add(" FROM ").id(table_name<T>);
-  add_where(f);
-  for(std::size_t i = 0; i < order_.size(); ++i) f.add(i ? ", " : " ORDER BY ").id(order_[i].column).add(order_[i].desc ? " DESC" : " ASC");
-  if(limit_)
-    f.add(" LIMIT ").val(*limit_);
-  else if(offset_ && db_.dialect() == Dialect::sqlite)
-    f.add(" LIMIT -1");
-  else if(offset_ && db_.dialect() == Dialect::mysql)
-    f.add(" LIMIT 18446744073709551615");
-  if(offset_) f.add(" OFFSET ").val(*offset_);
-  std::vector<T> out;
-  for(auto& row : db_.run(f).rows) out.push_back(detail::read_row<T>(row));
-  return out;
-}
-
-template <class T> std::optional<T> Query<T>::first() {
-  auto saved = limit_;
-  limit_ = 1;
-  auto rows = all();
-  limit_ = saved;
-  if(rows.empty()) return std::nullopt;
-  return std::move(rows.front());
-}
-
-template <class T> std::int64_t Query<T>::count() {
-  Frag f;
-  f.add("SELECT COUNT(*) FROM ").id(table_name<T>);
-  add_where(f);
-  return from_value<std::int64_t>(db_.run(f).rows.at(0).at(0));
-}
-
-template <class T> template <class... A> std::int64_t Query<T>::update(const A&... assigns) {
-  static_assert(sizeof...(A) > 0 && (std::same_as<A, Assign<T>> && ...), "update() takes col<...>.set(value)");
-  require_where();
-  Frag f;
-  f.add("UPDATE ").id(table_name<T>).add(" SET ");
-  bool first = true;
-  ((f.add(first ? "" : ", ").id(assigns.column).add(" = ").val(assigns.value), first = false), ...);
-  add_where(f);
-  return db_.run(f).affected;
-}
-
-template <class T> std::int64_t Query<T>::remove() {
-  require_where();
-  Frag f;
-  f.add("DELETE FROM ").id(table_name<T>);
-  add_where(f);
-  return db_.run(f).affected;
-}
 
 } // namespace orm
 
 #include "orm/pool.hpp"
+#include "orm/query.hpp"

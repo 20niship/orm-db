@@ -1,10 +1,40 @@
 #include "drv/mysql/driver.hpp"
 
 #include <cstdlib>
+#include <format>
 
 namespace orm {
 
-MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
+namespace {
+MYSQL* init() {
+  // mysql_init() が暗黙に行う library の初期化は thread safe でないので、先に 1 回だけ行う。
+  static const int library = mysql_library_init(0, nullptr, nullptr);
+  return library ? nullptr : mysql_init(nullptr);
+}
+
+// サーバーのエラー文のうち、値を含むものは定型文にする。末尾の列名・key 名は残す。
+std::string redact(const char* msg, unsigned code) {
+  const std::string_view text = msg;
+  const auto suffix = [&](std::string_view marker) {
+    const auto p = text.rfind(marker);
+    return p == text.npos ? std::string() : std::string(text.substr(p));
+  };
+  switch(code) {
+    case 1062:
+    case 1586: return "duplicate entry" + suffix(" for key ");
+    case 1292:
+    case 1366:
+    case 1367:
+    case 1411:
+    case 1525:
+    case 1690:
+    case 1761: return "invalid data (errno " + std::to_string(code) + ")" + suffix(" for column ");
+    default: return std::string(text);
+  }
+}
+} // namespace
+
+MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(init()) {
   if(!conn_) throw Error("mysql: out of memory");
   const unsigned timeout = 10;
   mysql_options(conn_, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
@@ -24,8 +54,9 @@ MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
   if(!mysql_real_connect(conn_, c.host.c_str(), c.user.c_str(), c.password.c_str(), c.database.c_str(), c.port, c.unix_socket.empty() ? nullptr : c.unix_socket.c_str(), CLIENT_FOUND_ROWS)) {
     const std::string msg = mysql_error(conn_);
     mysql_close(conn_);
-    throw Error("mysql connect: " + msg);
+    throw ConnectionError("mysql connect: " + msg);
   }
+  mariadb_ = std::string_view(mysql_get_server_info(conn_)).contains("MariaDB");
   // 識別子の quote と文字列の解釈をサーバー設定に依存させない。
   // constructor が例外を投げると destructor は呼ばれないので、ここで閉じる。
   try {
@@ -41,14 +72,44 @@ MysqlDriver::~MysqlDriver() {
   mysql_close(conn_);
 }
 
+void MysqlDriver::set_statement_timeout(std::chrono::milliseconds timeout) {
+  const auto ms = timeout.count();
+  exec(mariadb_ ? std::format("SET SESSION max_statement_time = {}.{:03}", ms / 1000, ms % 1000) : std::format("SET SESSION max_execution_time = {}", ms));
+}
+
 Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
+  if(sql == "BEGIN" || sql == "ROLLBACK") rolled_back_ = false;
   // 引数なしは text protocol (SAVEPOINT などは prepared statement にできない)。
   return params.empty() ? plain(sql) : prepared(sql, params);
 }
 
 [[noreturn]] void MysqlDriver::fail(const char* msg, unsigned code) {
-  if(code >= 2000 && code < 3000) broken_ = true; // client 側エラーは接続を捨てる
-  throw Error(std::string("mysql: ") + msg);
+  // client 側エラーと、サーバーが接続を切ったエラーは接続を捨てる。
+  if((code >= 2000 && code < 3000) || code == 1053 || code == 1927 || code == 4031) broken_ = true;
+  const std::string text = "mysql: " + redact(msg, code);
+  // deadlock などは transaction 全体が rollback され、以降の文は autocommit になる。
+  if(code == 1020 || code == 1213) rolled_back_ = true;
+  // errno は MySQL と MariaDB で番号が重ならないものだけを使う。
+  switch(code) {
+    case 1062:
+    case 1586: throw UniqueViolation(text);
+    case 1216:
+    case 1217:
+    case 1451:
+    case 1452: throw ForeignKeyViolation(text);
+    case 1020: // MariaDB の snapshot isolation の競合
+    case 1205:
+    case 1213: throw SerializationFailure(text);
+    case 1053:
+    case 1927:
+    case 2002:
+    case 2003:
+    case 2006:
+    case 2013:
+    case 2055:
+    case 4031: throw ConnectionError(text);
+    default: throw Error(text);
+  }
 }
 
 Value MysqlDriver::decode(const MYSQL_FIELD& f, std::string s) {
@@ -152,11 +213,17 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
   std::vector<MYSQL_BIND> res(n);
   std::vector<unsigned long> len(n);
   const std::unique_ptr<Flag[]> null(new Flag[n]());
+  std::vector<double> reals(n);
+  const auto is_real = [&](unsigned i) { return fields[i].type == MYSQL_TYPE_DOUBLE || fields[i].type == MYSQL_TYPE_FLOAT; };
   for(unsigned i = 0; i < n; ++i) {
     out.columns.emplace_back(fields[i].name);
     res[i].buffer_type = MYSQL_TYPE_STRING; // まず長さだけ取り、列ごとに読み直す
     res[i].length = &len[i];
     res[i].is_null = &null[i];
+    if(is_real(i)) { // MariaDB Connector/C は浮動小数の文字列としての長さを返さないので、直接受け取る。
+      res[i].buffer_type = MYSQL_TYPE_DOUBLE;
+      res[i].buffer = &reals[i];
+    }
   }
   check(mysql_stmt_bind_result(st.get(), res.data()));
   check(mysql_stmt_store_result(st.get()));
@@ -168,14 +235,8 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
         row.emplace_back();
         continue;
       }
-      // 浮動小数は文字列への変換を client に任せると長さが取れず 0 になるので、double で受け取る。
-      if(fields[i].type == MYSQL_TYPE_FLOAT || fields[i].type == MYSQL_TYPE_DOUBLE) {
-        double d = 0;
-        MYSQL_BIND one{};
-        one.buffer_type = MYSQL_TYPE_DOUBLE;
-        one.buffer = &d;
-        check(mysql_stmt_fetch_column(st.get(), &one, i, 0));
-        row.emplace_back(d);
+      if(is_real(i)) {
+        row.emplace_back(reals[i]);
         continue;
       }
       std::string s(len[i], '\0');

@@ -7,11 +7,22 @@
 
 namespace orm {
 
-PostgresDriver::PostgresDriver(const std::string& conninfo) : conn_(PQconnectdb(conninfo.c_str())) {
+namespace {
+// libpq の解析エラーは接続文字列の一部 (パスワードを含みうる) を返すので、先に解析して定型文にする。
+PGconn* open(const std::string& conninfo) {
+  if(conninfo.find('=') != std::string::npos || conninfo.find("://") != std::string::npos) {
+    const std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> parsed(PQconninfoParse(conninfo.c_str(), nullptr), &PQconninfoFree);
+    if(!parsed) throw ConnectionError("postgres connect: invalid connection string");
+  }
+  return PQconnectdb(conninfo.c_str());
+}
+} // namespace
+
+PostgresDriver::PostgresDriver(const std::string& conninfo) : conn_(open(conninfo)) {
   if(PQstatus(conn_) != CONNECTION_OK) {
     const std::string msg = PQerrorMessage(conn_);
     PQfinish(conn_);
-    throw Error("postgres connect: " + msg);
+    throw ConnectionError("postgres connect: " + msg);
   }
   PQsetClientEncoding(conn_, "UTF8");
   PQsetNoticeProcessor(conn_, [](void*, const char*) {}, nullptr);
@@ -30,6 +41,8 @@ PostgresDriver::~PostgresDriver() {
 }
 
 Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
+  // libpq は C 文字列として読むので、黙って切り詰めないように拒否する。
+  if(sql.find('\0') != std::string_view::npos) throw Error("postgres: SQL cannot contain NUL");
   // bind 値がなくても `??` を `?` にする。
   const std::string text = to_dollar_placeholders(sql);
   std::vector<std::string> storage(params.size());
@@ -53,18 +66,26 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
       formats[i] = 1;
     }
     values[i] = storage[i].c_str();
-    lengths[i] = static_cast<int>(storage[i].size());
+    lengths[i] = detail::int_length(storage[i].size());
   }
   // PQexecParams は 1 文しか受け付けない (stacked query 不可)。
-  const std::unique_ptr<PGresult, decltype(&PQclear)> res(PQexecParams(conn_, text.c_str(), static_cast<int>(params.size()), nullptr, values.data(), lengths.data(), formats.data(), 0), &PQclear);
+  const std::unique_ptr<PGresult, decltype(&PQclear)> res(PQexecParams(conn_, text.c_str(), detail::int_length(params.size()), nullptr, values.data(), lengths.data(), formats.data(), 0), &PQclear);
   const auto status = PQresultStatus(res.get());
   if(status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK) {
     // DETAIL は行の値を含むので、主メッセージだけを返す。
     const char* msg = PQresultErrorField(res.get(), PG_DIAG_MESSAGE_PRIMARY);
-    throw Error(std::string("postgres: ") + (msg ? msg : PQerrorMessage(conn_)));
+    const char* field = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+    const std::string_view state = field ? field : "";
+    // データの誤り (class 22) は主メッセージにも値が入るので、コードだけを返す。
+    const std::string text = state.starts_with("22") ? "postgres: invalid data (SQLSTATE " + std::string(state) + ")" : std::string("postgres: ") + (msg ? msg : PQerrorMessage(conn_));
+    if(state == "23505") throw UniqueViolation(text);
+    if(state == "23503" || state == "23001") throw ForeignKeyViolation(text); // 23001 は RESTRICT (PostgreSQL 18)
+    if(state == "40001" || state == "40P01" || state == "55P03") throw SerializationFailure(text);
+    if(state.starts_with("08") || state.starts_with("57P") || PQstatus(conn_) != CONNECTION_OK) throw ConnectionError(text);
+    throw Error(text);
   }
-  // 文が失敗した transaction の COMMIT は、エラーにならず rollback になる。
-  if(std::string_view(PQcmdStatus(res.get())) == "ROLLBACK" && sql == "COMMIT") throw Error("postgres: transaction was aborted by an earlier error; COMMIT rolled it back");
+  // 失敗した transaction の COMMIT は、エラーにならず ROLLBACK される。
+  if(sql == "COMMIT" && std::string_view(PQcmdStatus(res.get())) == "ROLLBACK") throw Error("postgres: transaction was rolled back because a statement in it failed");
   Rows out;
   const int n = PQnfields(res.get());
   for(int c = 0; c < n; ++c) out.columns.emplace_back(PQfname(res.get(), c));
