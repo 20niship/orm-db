@@ -36,6 +36,10 @@ struct[[= orm::table("rel_DocLabel")]] DocLabel {
   [[ = orm::primary_key, = orm::references(^^Doc::slug), = orm::max_length(64) ]] std::string doc;
   [[ = orm::primary_key, = orm::references(^^Label::name), = orm::max_length(64) ]] std::string label;
 };
+struct[[= orm::table("rel_TeamLabel")]] TeamLabel { // NULL を許す unique 列を参照する
+  [[ = orm::primary_key, = orm::references(^^Team::code), = orm::max_length(64) ]] std::string team;
+  [[ = orm::primary_key, = orm::references(^^Label::name), = orm::max_length(64) ]] std::string label;
+};
 } // namespace n
 struct[[= orm::table("rel_User")]] User {
   [[ = orm::primary_key, = orm::auto_increment ]] std::int64_t id;
@@ -57,9 +61,10 @@ struct[[= orm::table("rel_Follow")]] Follow { // 同じテーブル同士の多�
 };
 
 void reset(orm::Db& db, const std::string& label) {
-  test::drop_tables(db, {"rel_Follow", "rel_UserTag", "rel_Tag", "rel_User", "rel_DocLabel", "rel_Doc", "rel_Label", "rel_Book", "rel_Author", "rel_Member", "rel_Team", "_orm_migrations"});
+  test::drop_tables(
+    db, {"rel_Follow", "rel_UserTag", "rel_Tag", "rel_User", "rel_DocLabel", "rel_TeamLabel", "rel_Doc", "rel_Label", "rel_Book", "rel_Author", "rel_Member", "rel_Team", "_orm_migrations"});
   const auto dir = test::temp("relation_" + label);
-  const auto schema = orm::schema_of<User, Tag, UserTag, Follow, n::Author, n::Book, n::Team, n::Member, n::Doc, n::Label, n::DocLabel>();
+  const auto schema = orm::schema_of<User, Tag, UserTag, Follow, n::Author, n::Book, n::Team, n::Member, n::Doc, n::Label, n::DocLabel, n::TeamLabel>();
   orm::migrate::generate(dir, "init", schema, db.dialect());
   orm::migrate::apply(db, dir);
   std::filesystem::remove_all(dir);
@@ -103,6 +108,16 @@ TEST_CASE("related の SQL の回数は行数に比例しない") {
       CHECK(count_for({users[0]}) == 2);
       CHECK(count_for({users.begin(), users.begin() + 500}) == 2);
       CHECK(count_for(users) == 3); // 500 件ずつ
+      // 分割して読んでも結果は欠けない。
+      CHECK(db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users).size() == 600);
+
+      // 相手が 500 件を超える場合も同じ。
+      db.insert_many(std::vector<Tag>(600, Tag{0, "m"}));
+      db.transaction([&] {
+        for(auto& t : db.from<Tag>().where(col<^^Tag::name> == "m").all()) db.insert(UserTag{users[1].id, t.id, {}});
+      });
+      CHECK(count_for({users[1]}) == 3);
+      CHECK(db.related<^^UserTag::user_id, ^^UserTag::tag_id>(std::vector{users[1]}).at(users[1].id).size() == 601);
 
       // 起点が重複しても結果は増えない。関連のないキーは含まない。
       const User unknown{users.back().id + 100, "", ""};
@@ -210,6 +225,28 @@ TEST_CASE("文字列キーの関連は injection 文字列でも値として扱�
       CHECK(db.disconnect<^^n::DocLabel::doc, ^^n::DocLabel::label>(doc, label) == 1);
       CHECK(db.from<n::DocLabel>().count() == 1);
       CHECK(db.from<n::Doc>().count() == 1);
+    }
+  }
+}
+
+TEST_CASE("NULL を許す unique 列を参照する多対多は、キーが NULL の行を無視する") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto red = db.insert(n::Team{0, "red"});
+      const auto none = db.insert(n::Team{0, {}});
+      const n::Label label{"l"};
+      db.insert(label);
+      db.connect<^^n::TeamLabel::team, ^^n::TeamLabel::label>(red, label);
+      const auto labels = db.related<^^n::TeamLabel::team, ^^n::TeamLabel::label>(std::vector{red, none});
+      CHECK(labels.size() == 1);
+      CHECK(labels.at("red").size() == 1);
+      const auto teams = db.related<^^n::TeamLabel::label, ^^n::TeamLabel::team>(std::vector{label});
+      CHECK(teams.at("l").at(0).id == red.id);
+      CHECK_THROWS_AS((db.connect<^^n::TeamLabel::team, ^^n::TeamLabel::label>(none, label)), orm::Error);
+      CHECK(db.disconnect<^^n::TeamLabel::team, ^^n::TeamLabel::label>(none, label) == 0);
+      CHECK(db.from<n::TeamLabel>().count() == 1);
     }
   }
 }

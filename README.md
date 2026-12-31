@@ -141,7 +141,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - **upsert**: MySQL は衝突対象の列を指定できず、どの unique key でも発火する。MariaDB と MySQL で構文が違うので接続時に判別する。
 - **insert_many**: 自動採番や DEFAULT で省く列が変わる行と、文字列と Blob が合計 4 MiB を超える分は、別の文に分ける。
 - **エラー分類**: SQLite は拡張結果コード、PostgreSQL は SQLSTATE、MySQL は errno を例外型に変換する。lock 待ちの超過と SQLite の busy も `SerializationFailure` になる。
-- **多対多**: 中間テーブルは 2 つの FK を複合主キーにした struct である (違う形はコンパイルエラー)。`related` は中間テーブルと相手を `IN` で 500 件ずつ読むので、SQL の回数は行数に比例しない。相手の順序は不定である。`connect` は中間テーブルの FK の 2 列だけを挿入し、他の列は DB の DEFAULT になる。
+- **多対多**: 中間テーブルは 2 つの FK を複合主キーにした struct である (違う形はコンパイルエラー)。`related` は中間テーブルと相手を `IN` で 500 件ずつ読むので、SQL の回数は行数に比例しない。相手の順序は不定である。`connect` は中間テーブルの FK の 2 列だけを挿入し、他の列は DB の DEFAULT になる。中間テーブルに複合主キー以外の unique 制約があると、MySQL / MariaDB ではその衝突も何もせずに終わる (他の DB は `UniqueViolation`)。
 - **nested write**: `create_with` は親と子を 1 transaction で挿入する。子が持っていた FK の値は親のキーで上書きする。採番 id を返すため子は 1 行ずつ挿入するので、SQL の回数は子の数に比例する。
 - **timeout**: PostgreSQL は `statement_timeout`、MariaDB は `max_statement_time`、MySQL は `max_execution_time` (SELECT だけに効く)、SQLite は progress handler を使う。SQLite の lock 待ち (5 秒) は中断できない。超えた文は `orm::Error` になる。
 - **for_update**: SQLite では何もしない。PostgreSQL は `left_join`、`distinct`、`group_by`、集計との併用をエラーにする。
@@ -375,7 +375,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 18 件、うち doctest 66 ケース)。phase 2 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。phase 3 は手元の macOS で確認した。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 18 件、うち doctest 67 ケース)。phase 2 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。phase 3 は手元の macOS で確認した。
 
 | 検証したこと | 結果 |
 | --- | --- |

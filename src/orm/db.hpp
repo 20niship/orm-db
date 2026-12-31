@@ -206,7 +206,12 @@ public:
     }
     std::map<K, Parent> out;
     for_chunks(keys, [&](const std::vector<K>& chunk) {
-      for(auto& p : from<Parent>().where(col<Key>.in(chunk)).all()) out.emplace(p.[:Key:], p);
+      for(auto& p : from<Parent>().where(col<Key>.in(chunk)).all()) {
+        if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable)
+          out.emplace(*(p.[:Key:]), p);
+        else
+          out.emplace(p.[:Key:], p);
+      }
     });
     return out;
   }
@@ -216,7 +221,13 @@ public:
     using Child = typename Col<Fk>::Model;
     using K = typename Col<Key>::V;
     std::vector<K> keys;
-    for(auto& p : parents) keys.push_back(p.[:Key:]);
+    for(auto& p : parents) {
+      if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable) { // NULL のキーは子を持たない
+        if(p.[:Key:]) keys.push_back(*(p.[:Key:]));
+      } else {
+        keys.push_back(p.[:Key:]);
+      }
+    }
     std::map<K, std::vector<Child>> out;
     for_chunks(keys, [&](const std::vector<K>& chunk) {
       std::vector<typename Col<Fk>::V> values(chunk.begin(), chunk.end());
