@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: clang-format
+        run: git ls-files '*.hpp' '*.cpp' | xargs pipx run clang-format==23.1.8 --dry-run --Werror
+
+  test:
+    runs-on: ubuntu-latest
+    # C++26 reflection には GCC 16.2 が必要。ubuntu-24.04 の PPA は開発版なので 26.10 を使う。
+    container: ubuntu:26.10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: orm
+          POSTGRES_PASSWORD: orm-ci-only
+          POSTGRES_DB: orm_test
+        options: >-
+          --health-cmd "pg_isready -U orm -d orm_test"
+          --health-interval 5s
+          --health-retries 20
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_USER: orm
+          MARIADB_PASSWORD: orm-ci-only
+          MARIADB_DATABASE: orm_test
+          MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-retries 20
+    env:
+      ORM_TEST_REQUIRE_ALL: "1"
+      ORM_TEST_PG: host=postgres user=orm password=orm-ci-only dbname=orm_test
+      ORM_TEST_MYSQL_HOST: mariadb
+      ORM_TEST_MYSQL_USER: orm
+      ORM_TEST_MYSQL_PASSWORD: orm-ci-only
+    steps:
+      - name: Install packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            g++-16 gcc-16 cmake ninja-build pkg-config git ca-certificates \
+            libsqlite3-dev libpq-dev libmariadb-dev
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_C_COMPILER=gcc-16 -DCMAKE_CXX_COMPILER=g++-16
+          -DORM_WITH_POSTGRES=ON -DORM_WITH_MYSQL=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
