@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 
+#include "orm/introspect/codegen.hpp"
 #include "orm/migrate/diff.hpp"
 #include "orm/migrate/snapshot.hpp"
 
@@ -273,6 +274,46 @@ std::optional<std::string> rollback(Db& db, const std::filesystem::path& dir, bo
   else
     db.transaction(revert);
   return done;
+}
+
+std::string baseline(Db& db, const std::filesystem::path& dir, bool allow_drift) {
+  if(db.in_transaction()) throw Error("migrations cannot run inside a transaction");
+  const auto local = detail::list(dir);
+  if(local.empty()) throw Error("baseline needs a migration: generate one from the pulled models first");
+  const std::string name = local.front().filename().string();
+  const std::string sum = checksum(read_script(local.front() / "up.sql", db.dialect()));
+  const auto require_empty = [&] {
+    if(!history(db).empty()) throw Error("baseline needs an empty migration history");
+  };
+  // 失敗する場合は、履歴テーブルも作らない。
+  const auto report = introspect::read(db);
+  if(report.has_history) require_empty();
+  if(!allow_drift) {
+    auto differences = introspect::compare(parse(read(local.front() / "schema.snapshot")), report.schema, db.dialect());
+    // SQLite はテーブルを作り直して変更するので、読めない項目は後の migration で黙って消える。
+    if(db.dialect() == Dialect::sqlite)
+      for(auto& s : report.lost) differences.push_back("a table rebuild would drop it: " + s);
+    if(!differences.empty()) {
+      std::string msg = "the database differs from " + name + " (use --allow-drift to mark it applied anyway):";
+      for(auto& s : differences) msg += "\n  " + s;
+      throw Error(msg);
+    }
+  }
+  const Session session(db);
+  db.transaction([&] {
+    require_empty();
+    const std::vector<Value> p{name, sum, std::int64_t{1}};
+    db.run("INSERT INTO _orm_migrations (name, checksum, applied) VALUES (?, ?, ?)", p);
+  });
+  return name;
+}
+
+Drift drift(Db& db, const std::filesystem::path& dir) {
+  auto report = introspect::read(db);
+  const History applied = report.has_history ? checked_history(db, detail::list(dir)) : History{};
+  if(applied.empty()) throw Error("no applied migration to compare with (run apply or baseline)");
+  const Schema expected = parse(read(dir / applied.rbegin()->first / "schema.snapshot"));
+  return {introspect::compare(expected, report.schema, db.dialect()), std::move(report.warnings)};
 }
 
 } // namespace orm::migrate
