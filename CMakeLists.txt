@@ -30,7 +30,11 @@ orm_library(core
   src/orm/db.cpp
   src/orm/pool.cpp
   src/orm/types.cpp
+  src/drv/mysql/ddl.cpp
+  src/drv/postgres/ddl.cpp
+  src/drv/sqlite/ddl.cpp
   src/orm/migrate/cli.cpp
+  src/orm/migrate/ddl.cpp
   src/orm/migrate/diff.cpp
   src/orm/migrate/runner.cpp
   src/orm/migrate/snapshot.cpp)
