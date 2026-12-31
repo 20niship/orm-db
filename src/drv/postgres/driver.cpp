@@ -11,7 +11,7 @@ PostgresDriver::PostgresDriver(const std::string& conninfo) : conn_(PQconnectdb(
   if(PQstatus(conn_) != CONNECTION_OK) {
     const std::string msg = PQerrorMessage(conn_);
     PQfinish(conn_);
-    throw Error("postgres connect: " + msg);
+    throw ConnectionError("postgres connect: " + msg);
   }
   PQsetClientEncoding(conn_, "UTF8");
   PQsetNoticeProcessor(conn_, [](void*, const char*) {}, nullptr);
@@ -60,7 +60,14 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
   if(status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK) {
     // DETAIL は行の値を含むので、主メッセージだけを返す。
     const char* msg = PQresultErrorField(res.get(), PG_DIAG_MESSAGE_PRIMARY);
-    throw Error(std::string("postgres: ") + (msg ? msg : PQerrorMessage(conn_)));
+    const std::string text = std::string("postgres: ") + (msg ? msg : PQerrorMessage(conn_));
+    const char* field = PQresultErrorField(res.get(), PG_DIAG_SQLSTATE);
+    const std::string_view state = field ? field : "";
+    if(state == "23505") throw UniqueViolation(text);
+    if(state == "23503" || state == "23001") throw ForeignKeyViolation(text); // 23001 は RESTRICT (PostgreSQL 18)
+    if(state == "40001" || state == "40P01" || state == "55P03") throw SerializationFailure(text);
+    if(state.starts_with("08") || state.starts_with("57P") || PQstatus(conn_) != CONNECTION_OK) throw ConnectionError(text);
+    throw Error(text);
   }
   Rows out;
   const int n = PQnfields(res.get());

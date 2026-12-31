@@ -24,7 +24,7 @@ MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
   if(!mysql_real_connect(conn_, c.host.c_str(), c.user.c_str(), c.password.c_str(), c.database.c_str(), c.port, c.unix_socket.empty() ? nullptr : c.unix_socket.c_str(), CLIENT_FOUND_ROWS)) {
     const std::string msg = mysql_error(conn_);
     mysql_close(conn_);
-    throw Error("mysql connect: " + msg);
+    throw ConnectionError("mysql connect: " + msg);
   }
   // 識別子の quote と文字列の解釈をサーバー設定に依存させない。
   exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
@@ -42,7 +42,28 @@ Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
 
 [[noreturn]] void MysqlDriver::fail(const char* msg, unsigned code) {
   if(code >= 2000 && code < 3000) broken_ = true; // client 側エラーは接続を捨てる
-  throw Error(std::string("mysql: ") + msg);
+  const std::string text = std::string("mysql: ") + msg;
+  // errno は MySQL と MariaDB で番号が重ならないものだけを使う。
+  switch(code) {
+    case 1062:
+    case 1586: throw UniqueViolation(text);
+    case 1216:
+    case 1217:
+    case 1451:
+    case 1452: throw ForeignKeyViolation(text);
+    case 1020: // MariaDB の snapshot isolation の競合
+    case 1205:
+    case 1213: throw SerializationFailure(text);
+    case 1053:
+    case 1927:
+    case 2002:
+    case 2003:
+    case 2006:
+    case 2013:
+    case 2055:
+    case 4031: throw ConnectionError(text);
+    default: throw Error(text);
+  }
 }
 
 Value MysqlDriver::decode(const MYSQL_FIELD& f, std::string s) {

@@ -4,17 +4,14 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
-namespace orm {
+#include "orm/error.hpp"
 
-struct Error : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
+namespace orm {
 
 using Blob = std::vector<std::byte>;
 // 固定小数点数 (value / 10^scale)。SQLite は value を整数として、他の DB は 10 進の文字列として bind する。

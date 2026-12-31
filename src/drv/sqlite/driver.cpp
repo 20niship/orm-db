@@ -6,7 +6,7 @@ SqliteDriver::SqliteDriver(const std::string& path) {
   if(sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
     const std::string msg = db_ ? sqlite3_errmsg(db_) : "out of memory";
     sqlite3_close(db_);
-    throw Error("sqlite open: " + msg);
+    throw ConnectionError("sqlite open: " + msg);
   }
   sqlite3_busy_timeout(db_, 5000);
   exec("PRAGMA foreign_keys = ON");
@@ -18,7 +18,23 @@ SqliteDriver::~SqliteDriver() {
 }
 
 void SqliteDriver::check(int rc) const {
-  if(rc != SQLITE_OK) throw Error(std::string("sqlite: ") + sqlite3_errmsg(db_));
+  if(rc != SQLITE_OK) fail();
+}
+
+[[noreturn]] void SqliteDriver::fail() const {
+  const std::string msg = std::string("sqlite: ") + sqlite3_errmsg(db_);
+  switch(sqlite3_extended_errcode(db_)) {
+    case SQLITE_CONSTRAINT_UNIQUE:
+    case SQLITE_CONSTRAINT_PRIMARYKEY:
+    case SQLITE_CONSTRAINT_ROWID: throw UniqueViolation(msg);
+    case SQLITE_CONSTRAINT_FOREIGNKEY: throw ForeignKeyViolation(msg);
+    case SQLITE_CONSTRAINT_TRIGGER: // ON DELETE RESTRICT は trigger として実装されている
+      if(msg.ends_with("FOREIGN KEY constraint failed")) throw ForeignKeyViolation(msg);
+      break;
+  }
+  const int primary = sqlite3_errcode(db_) & 0xff;
+  if(primary == SQLITE_BUSY || primary == SQLITE_LOCKED) throw SerializationFailure(msg);
+  throw Error(msg);
 }
 
 Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {

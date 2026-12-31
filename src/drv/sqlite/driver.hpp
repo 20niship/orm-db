@@ -22,6 +22,7 @@ private:
   };
   using Stmt = std::unique_ptr<sqlite3_stmt, Finalize>;
   void check(int rc) const;
+  [[noreturn]] void fail() const;
   sqlite3* db_ = nullptr;
 };
 
