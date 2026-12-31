@@ -17,6 +17,7 @@ public:
   std::size_t max_params() const override { return static_cast<std::size_t>(sqlite3_limit(db_, SQLITE_LIMIT_VARIABLE_NUMBER, -1)); }
 
   bool tx_active() const override { return !sqlite3_get_autocommit(db_); }
+  bool tx_open() const override { return !sqlite3_get_autocommit(db_); }
   void set_statement_timeout(std::chrono::milliseconds timeout) override;
 
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;

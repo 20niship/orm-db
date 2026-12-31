@@ -44,6 +44,7 @@ void Pool::release(Db* raw) {
       reusable = false;
     }
   }
+  if(!reusable) db.reset(); // 空きを知らせる前に閉じて、開いたままの transaction の lock を外す
   std::lock_guard lock(mutex_);
   if(reusable) {
     idle_.push_back(std::move(db));

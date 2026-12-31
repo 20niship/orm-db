@@ -33,7 +33,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | relation の eager load | ○ | ○ | ○ | 済 | `db.parents<^^Post::author_id>(posts)`、`db.children<^^Post::author_id>(users)` | キーを集めて `IN` で 500 件ずつ読む |
 | 多対多・nested write | ○ | ○ | ○ | 済 | `db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users)`、`db.create_with<^^Post::author_id>(user, posts)` | 中間テーブルと相手を `IN` で読む。親の採番 id を子の FK に入れる |
 | transaction と入れ子 | ○ | ○ | ○ | 済 | `db.transaction([&] { ... })` | 深さを数え、入れ子は `SAVEPOINT`。isolation と retry を指定できる |
-| 接続プール | ○ | ○ | ○ | 済 | `auto db = pool.acquire();` | mutex と condition\_variable。壊れた接続は捨てる。取得 timeout あり |
+| 接続プール | ○ | ○ | ○ | 済 | `auto db = pool.acquire();` | mutex と condition\_variable。壊れた接続と、生SQL で transaction を開いたまま返された接続は捨てる。取得 timeout あり |
 | async | ○ | ○ | ○ | 済 | `co_await adb.run([](orm::Db& db) { ... })` | worker thread と `Pool` の上の coroutine |
 | 生SQL | ○ | ○ | ○ | 済 | `db.query("SELECT ... WHERE id = ?", id)` | `consteval` の `Sql` 型。実行時文字列は `unsafe_sql` |
 | migration の生成と適用 | ○ | ○ | ○ (Alembic) | 済 | `app generate <name>`、`app apply` | 直前の snapshot との差分から SQL を生成 |
@@ -192,7 +192,9 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 固定数の worker thread が `Pool` から接続を取り、渡された関数を実行して接続を返してから、coroutine を worker 上で再開する。transaction は 1 つの関数内で完結させ、thread をまたがない。同時実行数は thread 数が上限で、cancel は対応しない。
 
-`AsyncDb` の破棄は、投入済みの job と、その再開後に積まれた job がすべて終わるまで待つ。worker 自身から破棄した場合は自分を join せず、残りの job をその場で実行する。
+`AsyncDb` の破棄は、投入済みの job と、その再開後に積まれた job がすべて終わるまで待つ。worker 自身から破棄した場合は自分を join せず、残りの job をその場で実行する。ただし `run` に渡した関数の中で破棄すると、その関数の接続は返っていないので、残りの job は接続を待って timeout しうる。
+
+最適化なし (`-O0`) では、DB を待たずに終わる `Task` を 1 つの coroutine で数万回以上 `co_await` すると stack があふれる (`-O2` では起きない)。
 
 ### CMake で DB を切り替える (済)
 

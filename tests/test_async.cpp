@@ -266,3 +266,30 @@ TEST_CASE("T-26: fn の中で AsyncDb を破棄しても止まらない") {
           return 1;
         })) == 1);
 }
+
+TEST_CASE("T-26: 生SQL で開いた transaction は、次の利用者に引き継がない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db);
+      orm::Pool pool(backend.connect, 1);
+      orm::AsyncDb adb(pool, 1);
+      std::vector<orm::Sql> openers{"BEGIN", "SAVEPOINT s"};
+      if(db.dialect() == orm::Dialect::postgres) openers.pop_back(); // BEGIN の外では使えない
+      if(db.dialect() == orm::Dialect::mysql) openers = {"BEGIN", "SET autocommit = 0"};
+      for(const auto opener : openers) {
+        CAPTURE(opener.text());
+        db.run("DELETE FROM " + orm::quote_ident(db.dialect(), "AsyncItem"));
+        // 閉じ忘れる。
+        orm::sync_wait(adb.run([&](orm::Db& conn) {
+          conn.query(opener);
+          conn.insert(AsyncItem{0, "abandoned", 0});
+        }));
+        orm::sync_wait(adb.run([](orm::Db& conn) { conn.insert(AsyncItem{0, "kept", 0}); }));
+        // 前の insert は rollback され、後の insert は commit されている。
+        CHECK(db.from<AsyncItem>().count() == 1);
+        CHECK(db.from<AsyncItem>().first().value().name == "kept");
+      }
+    }
+  }
+}
