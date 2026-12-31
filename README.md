@@ -101,7 +101,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 ## 実装方法
 
-コード生成は使わず、C++26 の静的 reflection と annotation で struct を直接スキーマにする。現行はヘッダのみで、phase 0 で src/orm/ と src/drv/ に移して template でない実装を .cpp に分ける。GCC 16 の `-freflection` が必要。
+コード生成は使わず、C++26 の静的 reflection と annotation で struct を直接スキーマにする。本体は `src/orm/`、DB ごとの実装は `src/drv/` に置き、template でない実装は `.cpp` に分けている。GCC 16 の `-freflection` が必要。
 
 層は上から順に、スキーマ (reflection)、クエリ (`Frag`)、`Db`、`Driver` の 4 つである。上の層は下の層だけを使う。DB ごとの違いは `Driver` と DDL 生成に閉じ込める。
 
@@ -150,6 +150,8 @@ SQLite の `Decimal` は生SQL では 10^S 倍の整数に見える。`Uuid` を
 
 ### CMake で DB を切り替える (済)
 
+`orm::orm` を link すると本体と有効にした全 driver が使える。必要な driver だけにする場合は `orm::sqlite`、`orm::postgres`、`orm::mysql` を link する (本体の `orm::core` も付いてくる)。include path は `src/` である。
+
 | フラグ | 既定 | 使い方 | 内部実装 |
 | --- | --- | --- | --- |
 | `ORM_WITH_SQLITE` | ON | `-DORM_WITH_SQLITE=OFF` で無効化 | `find_package(SQLite3)` |
@@ -167,7 +169,7 @@ struct を定義し、`generate` と `apply` でテーブルを作ってから�
 ```cpp
 #include "orm/db.hpp"
 #include "orm/migrate.hpp"
-#include "drv/sqlite/driver.hpp"  // P0 で移動 (現行は orm/sqlite.hpp)
+#include "drv/sqlite/driver.hpp"
 using namespace std::chrono;
 
 enum class Role { member, admin };                                // P1
@@ -336,27 +338,42 @@ cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-16 -DCMAKE_C_COMPILER=gcc-16 -DORM_
 cmake --build build && ctest --test-dir build
 ```
 
+テストの接続先は環境変数で指定する。指定先のテーブルは削除されるので、テスト専用の DB を使う。
+
+| 環境変数 | 内容 |
+| --- | --- |
+| `ORM_TEST_PG` | PostgreSQL の接続文字列 (key=value 形式) |
+| `ORM_TEST_MYSQL_HOST` / `ORM_TEST_MYSQL_SOCKET` | MySQL / MariaDB の接続先。`_PORT`、`_USER`、`_PASSWORD` も指定できる |
+| `ORM_TEST_REQUIRE_ALL` | 有効な driver の接続先がなければ失敗させる |
+| `ORM_TEST_TLS` | 信頼できない証明書の拒否テストを実行する (サーバー側の TLS が必要)。MySQL は TCP で接続し、`ORM_TEST_MYSQL_TLS_USER` / `_PASSWORD` で別ユーザーにできる |
+
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 5 件、うち doctest 15 ケース)。
 
 | 検証したこと | 結果 |
 | --- | --- |
 | CRUD、条件式、relation、入れ子 transaction、接続プール | 3 DB で成功 |
 | migration: 作成、列 rename、型変更、table rename、FK の付け外し、index 変更、テーブル削除 | 3 DB で成功 |
+| transaction 内の `apply()` | 例外になり子行が残る (SQLite) |
 | `find_package` のビルド | 成功 |
 | SQLite と MariaDB Connector/C の FetchContent | 成功 (テストは SQLite と MariaDB) |
-| 別テーブルの列、型違いの値、実行時文字列の生SQL | コンパイルエラーになる |
-| 本物の MySQL サーバー、libmysqlclient | 未検証 |
-| Ubuntu 26.10 (CI、GCC 16.2、SQLite・PostgreSQL 18・MariaDB 11.8) | 成功 |
+| 別テーブルの列、型違いの値、実行時文字列の生SQL | コンパイルエラーになる (CTest) |
+| 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
+| ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
+| libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
+| 本物の MySQL 8.4 サーバー (CI) | 成功 |
+| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan) | 成功 |
+| macOS の CI | 成功 |
 | Windows | 未検証 |
 | 高負荷・長時間運用 | 未検証 |
 
 ### 本番投入の前に
 
 - 日時、Decimal、UUID、JSON の型がない。phase 1 で追加する。
-- 現行コードでは `migrate::apply()` を transaction 内で呼ばない。SQLite で子行が消える可能性があり、phase 0 で直す (再現テストは未実施)。
-- 対象が MySQL なら、本物の MySQL と libmysqlclient でテストを通す。
+- `migrate::apply()` は transaction 内では例外になる。
+- 整数や浮動小数の列との比較は C++ の暗黙変換を受け付ける (`col<^^User::id> == 1.5` は切り捨てられる)。
+- 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
 - DB を手で変更したずれ (drift) は、phase 5 まで検出できない。
 - MySQL の `insert` は、phase 4 まで DB の DEFAULT 値を返さない。
 - GCC 16 の reflection は新しい機能なので、コンパイラの版を固定する。
@@ -372,7 +389,7 @@ cmake --build build && ctest --test-dir build
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase はすべて未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0 は実装済みで、CI の全 job の確認が残っている。phase 1 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -387,7 +404,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 ### phase ごとの作業
 
-1 つの ID を 1 つの pull request にする。各 PR は CI (clang-format と Ubuntu の 3 DB テスト) を通し、機能表の状態を更新する。テストは doctest (FetchContent、v2.5.3) で書く。
+1 つの ID を 1 つの pull request にする。各 PR は CI (clang-format、Linux、macOS のテスト) を通し、機能表の状態を更新する。テストは doctest (FetchContent、v2.5.3) で書く。
 
 #### phase 0: 不具合修正と検証基盤
 
@@ -395,12 +412,12 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | --- | --- | --- | --- |
 | 0-1 (済) | doctest に移行 | `tests/test_{core,crud,migrate}.cpp` | 3 DB で 12 ケースが通る |
 | 0-2 (済) | CI と clang-format | `.github/workflows/ci.yml` | format と test の 2 job |
-| 0-3 | transaction 内の `apply()` を例外にする | `Db::in_transaction()`、`migrate.hpp` | 呼んでも子行が残り、例外になる |
-| 0-4 | snapshot に版番号 | `serialize` / `parse` | 版番号のない旧 snapshot を読める |
-| 0-5 | `src/orm/` と `src/drv/` へ移動、`.cpp` 分割 | CMake を `orm`、`orm_sqlite` などの target にする | 既存テストがそのまま通る |
-| 0-6 | compile fail テスト | `tests/compile_fail/` | 別テーブルの列、型違い、実行時文字列の 3 件 |
-| 0-7 | CI の拡張 | macOS、本物の MySQL、ASan / UBSan | 全 job が通る |
-| 0-8 | TLS の拒否テスト | driver の接続設定 | 不正な証明書で接続に失敗する |
+| 0-3 (済) | transaction 内の `apply()` を例外にする | `Db::in_transaction()`、`migrate/runner.cpp` | 呼んでも子行が残り、例外になる |
+| 0-4 (済) | snapshot に版番号 | `serialize` / `parse` | 版番号のない旧 snapshot を読める |
+| 0-5 (済) | `src/orm/` と `src/drv/` へ移動、`.cpp` 分割 | CMake を `orm`、`orm_sqlite` などの target にする | 既存テストがそのまま通る |
+| 0-6 (済) | compile fail テスト | `tests/compile_fail/` | 別テーブルの列、型違い、実行時文字列 (`std::string` と `const char*`) の 4 件 |
+| 0-7 (済) | CI の拡張 | macOS、本物の MySQL、ASan / UBSan | 全 job が通る |
+| 0-8 (済) | TLS の拒否テスト | `tests/test_tls.cpp`、driver の接続設定 | 不正な証明書で接続に失敗する |
 
 #### phase 1: 型と制約
 
@@ -521,25 +538,25 @@ introspection と seed の処理は状態を持たないので、クラスにせ
 
 ライブラリのコードはすべて `src/` に置き、`.hpp` と `.cpp` を同じ階層に並べる。DB の client library に依存しない本体は `src/orm/`、DB ごとの実装 (driver、DDL 生成、introspection) は `src/drv/` に分ける。include path は `src/` で、本体は今と同じ `#include "orm/db.hpp"`、driver は `#include "drv/sqlite/driver.hpp"` になる。
 
-phase 0 で `include/orm/` から移し、template でない実装を `.cpp` に分ける。template と reflection のコードは `.hpp` に残す。これでヘッダのみの構成ではなくなり、CMake でライブラリをビルドして link する形になる。
+template でない実装は `.cpp` に置き、template と reflection のコードは `.hpp` に残す。CMake でライブラリをビルドして link する形である。
 
 大きくなる `db.hpp` と `migrate.hpp` は分割し、元の名前は残してまとめ役にする。括弧内の数字は追加や変更をする phase を示す。
 
 ```text
 .
-├── CMakeLists.txt               # DB と機能のフラグ: 済 (0, 7)
+├── CMakeLists.txt               # DB と機能のフラグ: 済 (7)
 ├── README.md                    # 説明: 済 (7)
 ├── .clang-format                # 整形ルール: 済
 ├── LICENSE                      # ライセンス: 済 (7)
 ├── .github/
 │   └── workflows/
-│       └── ci.yml               # CI: 済 (0, 6)
+│       └── ci.yml               # CI: 済 (6)
 ├── cmake/
 │   └── ormConfig.cmake.in       # install / export: 新規 (7)
 ├── src/
 │   ├── orm/                     # 特定の DB に依存しない本体
 │   │   ├── core.hpp             # 値、Driver、生SQL: 済 (0, 2)
-│   │   ├── core.cpp             # core.hpp から分離 (0)
+│   │   ├── core.cpp             # core.hpp から分離: 済 (0)
 │   │   ├── error.hpp            # エラー分類: 新規 (2)
 │   │   ├── error.cpp            # 新規 (2)
 │   │   ├── schema.hpp           # annotation と reflection: 済 (1)
@@ -549,44 +566,45 @@ phase 0 で `include/orm/` から移し、template でない実装を `.cpp` に
 │   │   ├── expr.hpp             # 条件式と SQL 断片: db.hpp から分割 (2)
 │   │   ├── query.hpp            # Query, SelectQuery, 集計: db.hpp から分割 (2)
 │   │   ├── db.hpp               # Db と上記の include: 済 (2, 3)
-│   │   ├── pool.hpp             # Pool: db.hpp から分割 (2)
-│   │   ├── pool.cpp             # db.hpp から分割 (2)
+│   │   ├── db.cpp               # db.hpp から分離: 済 (0, 2)
+│   │   ├── pool.hpp             # Pool: 済 (2)
+│   │   ├── pool.cpp             # db.hpp から分割: 済 (2)
 │   │   ├── async.hpp            # AsyncDb: 新規 (6)
 │   │   ├── async.cpp            # 新規 (6)
 │   │   ├── migrate.hpp          # 公開 API と include: 済 (4)
 │   │   ├── migrate/
-│   │   │   ├── diff.hpp         # 差分計算: 分割 (4)
-│   │   │   ├── diff.cpp         # 分割 (4)
+│   │   │   ├── diff.hpp         # 差分計算: 済 (4)
+│   │   │   ├── diff.cpp         # 済 (4)
 │   │   │   ├── ddl.hpp          # DdlDialect interface: 分割 (4)
-│   │   │   ├── snapshot.hpp     # 版番号付き snapshot: 分割 (0, 4)
-│   │   │   ├── snapshot.cpp     # 分割 (0, 4)
-│   │   │   ├── runner.hpp       # apply、rollback、lock: 分割 (4)
-│   │   │   ├── runner.cpp       # 分割 (4)
-│   │   │   ├── cli.hpp          # CLI command: 分割 (4, 5)
-│   │   │   └── cli.cpp          # 分割 (4, 5)
+│   │   │   ├── snapshot.hpp     # 版番号付き snapshot: 済 (4)
+│   │   │   ├── snapshot.cpp     # 済 (4)
+│   │   │   ├── runner.hpp       # generate、apply、lock: 済 (4)
+│   │   │   ├── runner.cpp       # 済 (4)
+│   │   │   ├── cli.hpp          # CLI command: 済 (4, 5)
+│   │   │   └── cli.cpp          # 済 (4, 5)
 │   │   └── introspect/
 │   │       ├── codegen.hpp      # pull の出力と drift: 新規 (5)
 │   │       └── codegen.cpp      # 新規 (5)
 │   └── drv/                     # 特定の DB に依存する実装はすべてここ
 │       ├── sqlite/
-│       │   ├── driver.hpp       # SQLite driver: 済 (0, 2)
-│       │   ├── driver.cpp       # sqlite.hpp から分離 (0, 2)
+│       │   ├── driver.hpp       # SQLite driver: 済 (2)
+│       │   ├── driver.cpp       # 済 (2)
 │       │   ├── ddl.hpp          # SqliteDdl: 分割 (4)
 │       │   ├── ddl.cpp          # 分割 (4)
 │       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │       │   └── introspect.cpp   # 新規 (5)
 │       ├── postgres/
-│       │   ├── driver.hpp       # PostgreSQL driver: 済 (0, 2)
-│       │   ├── driver.cpp       # postgres.hpp から分離 (0, 2)
-│       │   ├── placeholders.hpp # ? を $n に変換: 済 (0)
-│       │   ├── placeholders.cpp # 分離 (0)
+│       │   ├── driver.hpp       # PostgreSQL driver: 済 (2)
+│       │   ├── driver.cpp       # 済 (2)
+│       │   ├── placeholders.hpp # ? を $n に変換: 済
+│       │   ├── placeholders.cpp # 済
 │       │   ├── ddl.hpp          # PostgresDdl: 分割 (4)
 │       │   ├── ddl.cpp          # 分割 (4)
 │       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │       │   └── introspect.cpp   # 新規 (5)
 │       └── mysql/
-│           ├── driver.hpp       # MySQL / MariaDB driver: 済 (0, 2)
-│           ├── driver.cpp       # mysql.hpp から分離 (0, 2)
+│           ├── driver.hpp       # MySQL / MariaDB driver: 済 (2)
+│           ├── driver.cpp       # 済 (2)
 │           ├── ddl.hpp          # MysqlDdl: 分割 (4)
 │           ├── ddl.cpp          # 分割 (4)
 │           ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
@@ -598,13 +616,17 @@ phase 0 で `include/orm/` から移し、template でない実装を `.cpp` に
 │   ├── test_util.hpp            # DB 一覧と共通処理: 済 (0)
 │   ├── test_crud.cpp            # CRUD: 済 (0)
 │   ├── test_migrate.cpp         # migration: 済 (0)
+│   ├── test_tls.cpp             # 証明書の拒否: 済 (0)
+│   ├── tls/
+│   │   └── wrong_ca.pem         # 拒否テスト用の無関係な CA: 済 (0)
 │   ├── test_types.cpp           # 新規 (1)
 │   ├── test_query.cpp           # 新規 (2)
 │   ├── test_relation.cpp        # 新規 (3)
 │   ├── test_introspect.cpp      # 新規 (5)
 │   ├── test_async.cpp           # 新規 (6)
 │   ├── compile_fail/
-│   │   └── *.cpp                # コンパイルエラーの確認: 新規 (0)
+│   │   ├── models.hpp           # 共通のモデル: 済 (0)
+│   │   └── *.cpp                # コンパイルエラーの確認: 済 (0)
 │   └── fuzz/
 │       └── *.cpp                # parser の fuzz: 新規 (7)
 └── examples/

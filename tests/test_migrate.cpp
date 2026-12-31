@@ -153,3 +153,37 @@ TEST_CASE("SQLite のテーブル作り直しで子行が消えない") {
   std::filesystem::remove_all(dir);
 }
 #endif
+
+#ifdef ORM_WITH_SQLITE
+// transaction 内では PRAGMA foreign_keys = OFF が無視され、作り直しの DROP TABLE で子行が消える。
+TEST_CASE("transaction 内の apply() は例外になり子行が残る") {
+  const auto dir = test::temp("apply_in_tx");
+  orm::Db db(orm::sqlite(":memory:"));
+  const orm::Schema s1{{"p", {{.name = "id", .type = orm::Type::int64, .pk = true}, {.name = "v", .type = orm::Type::text}}, ""},
+                       {"c", {{.name = "pid", .type = orm::Type::int64, .ref_table = "p", .ref_column = "id", .on_delete = orm::OnDelete::cascade}}, ""}};
+  auto s2 = s1;
+  s2[0].columns[1].nullable = true;
+  orm::migrate::generate(dir, "a", s1, db.dialect());
+  orm::migrate::apply(db, dir);
+  db.run("INSERT INTO p VALUES (1, 'x')");
+  db.run("INSERT INTO c VALUES (1)");
+  orm::migrate::generate(dir, "b", s2, db.dialect());
+  db.transaction([&] { CHECK_THROWS_AS(orm::migrate::apply(db, dir), orm::Error); });
+  CHECK(db.run("SELECT * FROM c").rows.size() == 1);
+  std::filesystem::remove_all(dir);
+}
+#endif
+
+TEST_CASE("snapshot は版番号を持ち、版番号のない旧形式も読める") {
+  const std::string legacy = "T \"p\"\nC \"id\" 2 0 1 0 0 0 0 \"\" \"\" \"\" 0\n";
+  const auto schema = orm::migrate::parse(legacy);
+  REQUIRE(schema.size() == 1);
+  CHECK(schema[0].name == "p");
+  CHECK(schema[0].columns.at(0).pk);
+  const auto current = orm::migrate::serialize(schema);
+  CHECK(current == "V 1\n" + legacy);
+  CHECK(orm::migrate::serialize(orm::migrate::parse(current)) == current);
+  CHECK_THROWS_AS(orm::migrate::parse("V 2\n" + legacy), orm::Error);
+  CHECK_THROWS_AS(orm::migrate::parse("V x\n" + legacy), orm::Error);
+  CHECK_THROWS_AS(orm::migrate::parse(legacy + "V 1\n"), orm::Error);
+}

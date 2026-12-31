@@ -1,9 +1,9 @@
 // 使い方: blog_example generate init && blog_example apply && blog_example
 #include <iostream>
 
+#include "drv/sqlite/driver.hpp"
 #include "orm/db.hpp"
 #include "orm/migrate.hpp"
-#include "orm/sqlite.hpp"
 
 struct User {
   [[ = orm::primary_key, = orm::auto_increment ]] std::int64_t id;

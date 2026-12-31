@@ -1,0 +1,48 @@
+// MySQL / MariaDB (libmysqlclient または MariaDB Connector/C)。
+#pragma once
+#include <mysql.h>
+
+#include <type_traits>
+
+#include "orm/core.hpp"
+
+namespace orm {
+
+struct MysqlConfig {
+  std::string host = "127.0.0.1", user, password, database;
+  unsigned port = 3306;
+  std::string unix_socket;
+  std::string ssl_ca; // 指定すると TLS 必須 + サーバー証明書を検証
+};
+
+class MysqlDriver final : public Driver {
+public:
+  explicit MysqlDriver(const MysqlConfig& config);
+  ~MysqlDriver() override;
+  MysqlDriver(const MysqlDriver&) = delete;
+  MysqlDriver& operator=(const MysqlDriver&) = delete;
+
+  Dialect dialect() const override { return Dialect::mysql; }
+  bool ok() const override { return !broken_; }
+
+  Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
+
+private:
+  using Flag = std::remove_pointer_t<decltype(MYSQL_BIND::is_null)>; // my_bool または bool
+  using Result = std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)>;
+
+  [[noreturn]] void fail(const char* msg, unsigned code);
+
+  static Value decode(const MYSQL_FIELD& f, std::string s);
+
+  Rows plain(std::string_view sql);
+
+  Rows prepared(std::string_view sql, std::span<const Value> params);
+
+  MYSQL* conn_;
+  bool broken_ = false;
+};
+
+std::unique_ptr<Driver> mysql(const MysqlConfig& config);
+
+} // namespace orm

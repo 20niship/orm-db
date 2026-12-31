@@ -1,29 +1,12 @@
-// スキーマ差分から SQL を生成し、履歴テーブルで適用を管理する。
-// 差分の元は直前の migration に保存した snapshot (DB の introspection はしない)。
-#pragma once
+#include "orm/migrate/diff.hpp"
+
 #include <algorithm>
-#include <cstdio>
-#include <filesystem>
 #include <format>
-#include <fstream>
-#include <iomanip>
-#include <iostream>
 #include <map>
 #include <set>
-#include <sstream>
-
-#include "db.hpp"
 
 namespace orm::migrate {
-
-struct Plan {
-  std::vector<std::string> statements;
-  std::vector<std::string> destructive; // データを失う、または既存データで失敗しうる変更
-};
-
-namespace detail {
-
-inline constexpr std::string_view breakpoint = "\n--> statement-breakpoint\n";
+namespace {
 
 struct Gen {
   Dialect d;
@@ -101,7 +84,7 @@ struct Fk {
   bool operator==(const Fk&) const = default;
 };
 
-inline std::map<std::string, Index> indexes(const Schema& s) {
+std::map<std::string, Index> indexes(const Schema& s) {
   std::map<std::string, Index> out;
   for(auto& t : s)
     for(auto& c : t.columns) {
@@ -110,7 +93,7 @@ inline std::map<std::string, Index> indexes(const Schema& s) {
     }
   return out;
 }
-inline std::map<std::string, Fk> foreign_keys(const Schema& s) {
+std::map<std::string, Fk> foreign_keys(const Schema& s) {
   std::map<std::string, Fk> out;
   for(auto& t : s)
     for(auto& c : t.columns)
@@ -118,14 +101,14 @@ inline std::map<std::string, Fk> foreign_keys(const Schema& s) {
   return out;
 }
 
-inline const Table* find(const Schema& s, std::string_view name) {
+const Table* find(const Schema& s, std::string_view name) {
   for(auto& t : s)
     if(t.name == name) return &t;
   return nullptr;
 }
 
 // 参照される側を先に並べる。循環参照は未対応。
-inline std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
+std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
   std::vector<const Table*> out;
   std::set<std::string> pending;
   for(auto* t : in) pending.insert(t->name);
@@ -141,10 +124,9 @@ inline std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
   return out;
 }
 
-} // namespace detail
+} // namespace
 
-inline Plan diff(Schema old, const Schema& now, Dialect d) {
-  using namespace detail;
+Plan diff(Schema old, const Schema& now, Dialect d) {
   const Gen g{d};
   Plan plan;
   auto& out = plan.statements;
@@ -304,223 +286,6 @@ inline Plan diff(Schema old, const Schema& now, Dialect d) {
     out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + g.q(i.column) + ")");
   }
   return plan;
-}
-
-// ---- snapshot ----
-inline std::string serialize(const Schema& s) {
-  std::ostringstream o;
-  for(auto& t : s) {
-    o << "T " << std::quoted(t.name) << '\n';
-    for(auto& c : t.columns)
-      o << "C " << std::quoted(c.name) << ' ' << int(c.type) << ' ' << c.nullable << ' ' << c.pk << ' ' << c.auto_inc << ' ' << c.unique << ' ' << c.index << ' ' << c.max_len << ' '
-        << std::quoted(c.def) << ' ' << std::quoted(c.ref_table) << ' ' << std::quoted(c.ref_column) << ' ' << int(c.on_delete) << '\n';
-  }
-  return o.str();
-}
-inline Schema parse(const std::string& text) {
-  std::istringstream in(text);
-  Schema s;
-  std::string tag;
-  while(in >> tag) {
-    if(tag == "T") {
-      s.emplace_back();
-      in >> std::quoted(s.back().name);
-    } else if(tag == "C" && !s.empty()) {
-      Column c;
-      int type = 0, on_delete = 0;
-      in >> std::quoted(c.name) >> type >> c.nullable >> c.pk >> c.auto_inc >> c.unique >> c.index >> c.max_len >> std::quoted(c.def) >> std::quoted(c.ref_table) >> std::quoted(c.ref_column) >>
-        on_delete;
-      c.type = Type(type);
-      c.on_delete = OnDelete(on_delete);
-      s.back().columns.push_back(std::move(c));
-    } else {
-      throw Error("broken snapshot");
-    }
-    if(!in) throw Error("broken snapshot");
-  }
-  return s;
-}
-
-namespace detail {
-inline std::string read(const std::filesystem::path& p) {
-  std::ifstream in(p, std::ios::binary);
-  if(!in) throw Error("cannot read " + p.string());
-  return {std::istreambuf_iterator<char>(in), {}};
-}
-inline void write(const std::filesystem::path& p, std::string_view text) {
-  std::ofstream out(p, std::ios::binary);
-  out << text;
-  if(!out.flush()) throw Error("cannot write " + p.string());
-}
-inline std::vector<std::filesystem::path> list(const std::filesystem::path& dir) {
-  std::vector<std::filesystem::path> out;
-  if(std::filesystem::exists(dir))
-    for(auto& e : std::filesystem::directory_iterator(dir))
-      if(e.is_directory()) out.push_back(e.path());
-  std::ranges::sort(out);
-  return out;
-}
-// 適用済みファイルの書き換え検知用 (改ざん対策ではない)。
-inline std::string checksum(std::string_view s) {
-  std::uint64_t h = 1469598103934665603ull;
-  for(unsigned char c : s)
-    if(c != '\r') h = (h ^ c) * 1099511628211ull;
-  return std::format("{:016x}", h);
-}
-inline const char* dialect_name(Dialect d) {
-  return d == Dialect::sqlite ? "sqlite" : d == Dialect::postgres ? "postgres" : "mysql";
-}
-inline void ensure_history(Db& db) {
-  db.run("CREATE TABLE IF NOT EXISTS _orm_migrations (name VARCHAR(255) PRIMARY KEY, "
-         "checksum VARCHAR(16) NOT NULL, applied INTEGER NOT NULL)");
-}
-} // namespace detail
-
-// 差分があれば dir/NNNN_name/{up.sql, schema.snapshot} を作り、そのパスを返す。DB 接続は不要。
-inline std::optional<std::filesystem::path> generate(const std::filesystem::path& dir, std::string_view name, const Schema& now, Dialect d, bool allow_destructive = false) {
-  const bool valid = !name.empty() && std::ranges::all_of(name, [](unsigned char c) { return std::isalnum(c) || c == '_'; });
-  if(!valid) throw Error("migration name must match [A-Za-z0-9_]+");
-  const auto existing = detail::list(dir);
-  Schema old;
-  if(!existing.empty()) old = parse(detail::read(existing.back() / "schema.snapshot"));
-  const Plan plan = diff(std::move(old), now, d);
-  if(plan.statements.empty()) return std::nullopt;
-  if(!allow_destructive && !plan.destructive.empty()) {
-    std::string msg = "destructive changes (use --allow-destructive, or renamed_from for renames):";
-    for(auto& s : plan.destructive) msg += "\n  " + s;
-    throw Error(msg);
-  }
-  int number = 1;
-  if(!existing.empty()) number = std::stoi(existing.back().filename().string()) + 1;
-  const auto out = dir / std::format("{:04}_{}", number, name);
-  std::filesystem::create_directories(out);
-  std::string sql = std::format("-- dialect: {}", detail::dialect_name(d));
-  for(auto& s : plan.statements) sql += std::string(detail::breakpoint) + s;
-  detail::write(out / "up.sql", sql + "\n");
-  detail::write(out / "schema.snapshot", serialize(now));
-  return out;
-}
-
-// 未適用の migration を順に適用し、適用した名前を返す。
-// SQLite/PostgreSQL は 1 migration = 1 transaction。MySQL の DDL は rollback できないので、
-// 途中で失敗した migration は applied=0 で残り、手で直すまで以降を拒否する。
-inline std::vector<std::string> apply(Db& db, const std::filesystem::path& dir) {
-  const Dialect d = db.dialect();
-  detail::ensure_history(db);
-
-  struct Lock {
-    Db& db;
-    Dialect d;
-    Lock(Db& db, Dialect d) : db(db), d(d) {
-      if(d == Dialect::postgres) db.run("SELECT pg_advisory_lock(727274)");
-      if(d == Dialect::mysql && db.run("SELECT GET_LOCK(CONCAT('orm_migrate:', DATABASE()), 30)").rows.at(0).at(0) != Value(std::int64_t{1})) throw Error("could not get migration lock");
-    }
-    ~Lock() {
-      try {
-        if(d == Dialect::postgres) db.run("SELECT pg_advisory_unlock(727274)");
-        if(d == Dialect::mysql) db.run("SELECT RELEASE_LOCK(CONCAT('orm_migrate:', DATABASE()))");
-      } catch(const Error&) { // 接続が切れればロックも解放される
-      }
-    }
-  } lock(db, d);
-
-  auto history = [&] {
-    std::map<std::string, std::pair<std::string, bool>> out;
-    for(auto& r : db.run("SELECT name, checksum, applied FROM _orm_migrations").rows) out[std::get<std::string>(r[0])] = {std::get<std::string>(r[1]), std::get<std::int64_t>(r[2]) != 0};
-    return out;
-  };
-
-  const auto local = detail::list(dir);
-  std::set<std::string> names;
-  for(auto& p : local) names.insert(p.filename().string());
-  for(auto& [name, rec] : history()) {
-    if(!names.contains(name)) throw Error("applied migration is missing locally: " + name);
-    if(!rec.second) throw Error("migration failed halfway, fix the database by hand: " + name);
-  }
-
-  std::vector<std::string> done;
-  for(auto& path : local) {
-    const std::string name = path.filename().string();
-    const std::string sql = detail::read(path / "up.sql");
-    const std::string sum = detail::checksum(sql);
-    const std::string header = std::string("-- dialect: ") + detail::dialect_name(d);
-    if(!sql.starts_with(header + "\n")) throw Error(name + " was generated for another database");
-
-    auto run_all = [&] {
-      std::string_view rest = sql;
-      while(true) {
-        const auto pos = rest.find(detail::breakpoint);
-        if(pos == rest.npos) break;
-        rest.remove_prefix(pos + detail::breakpoint.size());
-        db.run(rest.substr(0, rest.find(detail::breakpoint)));
-      }
-    };
-    auto check = [&] { // 適用済みなら true
-      auto h = history();
-      auto it = h.find(name);
-      if(it == h.end()) return false;
-      if(it->second.first != sum) throw Error("applied migration was modified: " + name);
-      return true;
-    };
-    auto record = [&](int applied) {
-      const std::vector<Value> p{name, sum, std::int64_t{applied}};
-      db.run("INSERT INTO _orm_migrations (name, checksum, applied) VALUES (?, ?, ?)", p);
-    };
-
-    if(d == Dialect::mysql) {
-      if(check()) continue;
-      record(0);
-      run_all();
-      const std::vector<Value> p{name};
-      db.run("UPDATE _orm_migrations SET applied = 1 WHERE name = ?", p);
-      done.push_back(name);
-      continue;
-    }
-    // SQLite のテーブル作り直しは FK を切らないと ON DELETE CASCADE で子が消える。
-    if(d == Dialect::sqlite) db.run("PRAGMA foreign_keys = OFF");
-    try {
-      bool ran = false;
-      db.transaction([&] {
-        if(check()) return;
-        run_all();
-        if(d == Dialect::sqlite && !db.run("PRAGMA foreign_key_check").rows.empty()) throw Error("foreign key violation after " + name);
-        record(1);
-        ran = true;
-      });
-      if(ran) done.push_back(name);
-    } catch(...) {
-      if(d == Dialect::sqlite) db.run("PRAGMA foreign_keys = ON");
-      throw;
-    }
-    if(d == Dialect::sqlite) db.run("PRAGMA foreign_keys = ON");
-  }
-  return done;
-}
-
-// アプリに数行で組み込む CLI: generate <name> [--allow-destructive] | apply | status
-template <class... Models> int cli(int argc, char** argv, Dialect d, const std::function<std::unique_ptr<Driver>()>& connect, const std::filesystem::path& dir = "migrations") try {
-  const std::string_view cmd = argc > 1 ? argv[1] : "";
-  if(cmd == "generate" && argc > 2) {
-    const bool force = argc > 3 && std::string_view(argv[3]) == "--allow-destructive";
-    auto p = generate(dir, argv[2], schema_of<Models...>(), d, force);
-    std::cout << (p ? "created " + p->string() : "no changes") << '\n';
-  } else if(cmd == "apply") {
-    Db db(connect());
-    for(auto& n : apply(db, dir)) std::cout << "applied " << n << '\n';
-  } else if(cmd == "status") {
-    Db db(connect());
-    detail::ensure_history(db);
-    std::set<std::string> applied;
-    for(auto& r : db.run("SELECT name FROM _orm_migrations WHERE applied = 1").rows) applied.insert(std::get<std::string>(r[0]));
-    for(auto& p : detail::list(dir)) std::cout << (applied.contains(p.filename().string()) ? "applied  " : "pending  ") << p.filename().string() << '\n';
-  } else {
-    std::cerr << "usage: generate <name> [--allow-destructive] | apply | status\n";
-    return 2;
-  }
-  return 0;
-} catch(const std::exception& e) {
-  std::cerr << "error: " << e.what() << '\n';
-  return 1;
 }
 
 } // namespace orm::migrate

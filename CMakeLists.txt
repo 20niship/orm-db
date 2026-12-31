@@ -14,13 +14,39 @@ endif()
 
 include(FetchContent)
 
+# orm::orm は本体と有効にした全 driver。必要な driver だけなら orm::sqlite などを link する (本体も付いてくる)。
+function(orm_library name)
+  add_library(orm_${name} STATIC ${ARGN})
+  add_library(orm::${name} ALIAS orm_${name})
+  target_compile_options(orm_${name} PRIVATE -Wall -Wextra)
+endfunction()
+
 add_library(orm INTERFACE)
 add_library(orm::orm ALIAS orm)
-target_include_directories(orm INTERFACE include)
-target_compile_features(orm INTERFACE cxx_std_26)
-target_compile_options(orm INTERFACE -freflection)
+
+orm_library(core
+  src/orm/core.cpp
+  src/orm/db.cpp
+  src/orm/pool.cpp
+  src/orm/migrate/cli.cpp
+  src/orm/migrate/diff.cpp
+  src/orm/migrate/runner.cpp
+  src/orm/migrate/snapshot.cpp)
+target_include_directories(orm_core PUBLIC src)
+target_compile_features(orm_core PUBLIC cxx_std_26)
+target_compile_options(orm_core PUBLIC -freflection)
+target_link_libraries(orm INTERFACE orm_core)
+
+function(orm_driver name)
+  orm_library(${name} ${ARGN})
+  string(TOUPPER ${name} upper)
+  target_compile_definitions(orm_${name} PUBLIC ORM_WITH_${upper})
+  target_link_libraries(orm_${name} PUBLIC orm_core)
+  target_link_libraries(orm INTERFACE orm_${name})
+endfunction()
 
 if(ORM_WITH_SQLITE)
+  orm_driver(sqlite src/drv/sqlite/driver.cpp)
   if(ORM_FETCH_SQLITE)
     FetchContent_Declare(sqlite_amalgamation
       URL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
@@ -31,22 +57,22 @@ if(ORM_WITH_SQLITE)
     target_include_directories(orm_sqlite3 PUBLIC ${sqlite_amalgamation_SOURCE_DIR})
     find_package(Threads REQUIRED)
     target_link_libraries(orm_sqlite3 PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-    target_link_libraries(orm INTERFACE orm_sqlite3)
+    target_link_libraries(orm_sqlite PUBLIC orm_sqlite3)
   else()
     find_package(SQLite3 3.37 REQUIRED)
-    target_link_libraries(orm INTERFACE SQLite3::SQLite3)
+    target_link_libraries(orm_sqlite PUBLIC SQLite3::SQLite3)
   endif()
-  target_compile_definitions(orm INTERFACE ORM_WITH_SQLITE)
 endif()
 
 if(ORM_WITH_POSTGRES)
   # libpq は CMake プロジェクトではないので FetchContent しない。
   find_package(PostgreSQL REQUIRED)
-  target_link_libraries(orm INTERFACE PostgreSQL::PostgreSQL)
-  target_compile_definitions(orm INTERFACE ORM_WITH_POSTGRES)
+  orm_driver(postgres src/drv/postgres/driver.cpp src/drv/postgres/placeholders.cpp)
+  target_link_libraries(orm_postgres PUBLIC PostgreSQL::PostgreSQL)
 endif()
 
 if(ORM_WITH_MYSQL)
+  orm_driver(mysql src/drv/mysql/driver.cpp)
   if(ORM_FETCH_MARIADB)
     set(WITH_UNIT_TESTS OFF CACHE BOOL "")
     set(WITH_EXTERNAL_ZLIB ON CACHE BOOL "")
@@ -56,15 +82,14 @@ if(ORM_WITH_MYSQL)
       GIT_SHALLOW ON
       EXCLUDE_FROM_ALL)
     FetchContent_MakeAvailable(mariadb_connector_c)
-    target_link_libraries(orm INTERFACE mariadbclient)
-    target_include_directories(orm SYSTEM INTERFACE
+    target_link_libraries(orm_mysql PUBLIC mariadbclient)
+    target_include_directories(orm_mysql SYSTEM PUBLIC
       ${mariadb_connector_c_SOURCE_DIR}/include ${mariadb_connector_c_BINARY_DIR}/include)
   else()
     find_package(PkgConfig REQUIRED)
     pkg_search_module(MYSQL REQUIRED IMPORTED_TARGET libmariadb mysqlclient)
-    target_link_libraries(orm INTERFACE PkgConfig::MYSQL)
+    target_link_libraries(orm_mysql PUBLIC PkgConfig::MYSQL)
   endif()
-  target_compile_definitions(orm INTERFACE ORM_WITH_MYSQL)
 endif()
 
 if(ORM_BUILD_TESTS)
@@ -77,10 +102,29 @@ if(ORM_BUILD_TESTS)
   set(DOCTEST_WITH_TESTS OFF CACHE BOOL "")
   FetchContent_MakeAvailable(doctest)
 
-  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp)
+  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_tls.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
+  if(NOT ORM_WITH_POSTGRES)
+    # ? 変換は libpq に依存しないので、driver が無効でもテストする。
+    target_sources(orm_test PRIVATE src/drv/postgres/placeholders.cpp)
+  endif()
   add_test(NAME orm_test COMMAND orm_test)
+
+  # コンパイルに失敗することを確認する。想定した診断が出なければテストは失敗する。
+  function(orm_compile_fail name expected)
+    add_library(compile_fail_${name} OBJECT EXCLUDE_FROM_ALL tests/compile_fail/${name}.cpp)
+    target_link_libraries(compile_fail_${name} PRIVATE orm::core)
+    add_test(NAME compile_fail_${name} COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target compile_fail_${name})
+    set_tests_properties(compile_fail_${name} PROPERTIES
+      PASS_REGULAR_EXPRESSION "${expected}"
+      ENVIRONMENT LC_ALL=C
+      RESOURCE_LOCK build_dir)
+  endfunction()
+  orm_compile_fail(other_table_column "cannot convert 'orm::Expr<Post>' to 'const orm::Expr<User>&'")
+  orm_compile_fail(value_type_mismatch "invalid conversion from 'const char\\*' to 'orm::Col<")
+  orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")
+  orm_compile_fail(runtime_sql_pointer "call to consteval function 'orm::Sql\\(input\\)' is not a constant expression")
 
   if(ORM_WITH_SQLITE)
     add_executable(blog_example examples/blog.cpp)

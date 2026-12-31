@@ -12,13 +12,13 @@
 
 #include "orm/db.hpp"
 #ifdef ORM_WITH_SQLITE
-#include "orm/sqlite.hpp"
+#include "drv/sqlite/driver.hpp"
 #endif
 #ifdef ORM_WITH_POSTGRES
-#include "orm/postgres.hpp"
+#include "drv/postgres/driver.hpp"
 #endif
 #ifdef ORM_WITH_MYSQL
-#include "orm/mysql.hpp"
+#include "drv/mysql/driver.hpp"
 #endif
 
 namespace test {

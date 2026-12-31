@@ -7,7 +7,7 @@
 #include <optional>
 #include <type_traits>
 
-#include "core.hpp"
+#include "orm/core.hpp"
 
 namespace orm {
 

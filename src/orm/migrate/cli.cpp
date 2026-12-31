@@ -1,0 +1,35 @@
+#include "orm/migrate/cli.hpp"
+
+#include <iostream>
+#include <set>
+
+#include "orm/migrate/runner.hpp"
+
+namespace orm::migrate::detail {
+
+int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::function<std::unique_ptr<Driver>()>& connect, const std::filesystem::path& dir) try {
+  const std::string_view cmd = argc > 1 ? argv[1] : "";
+  if(cmd == "generate" && argc > 2) {
+    const bool force = argc > 3 && std::string_view(argv[3]) == "--allow-destructive";
+    auto p = generate(dir, argv[2], schema, d, force);
+    std::cout << (p ? "created " + p->string() : "no changes") << '\n';
+  } else if(cmd == "apply") {
+    Db db(connect());
+    for(auto& n : apply(db, dir)) std::cout << "applied " << n << '\n';
+  } else if(cmd == "status") {
+    Db db(connect());
+    ensure_history(db);
+    std::set<std::string> applied;
+    for(auto& r : db.run("SELECT name FROM _orm_migrations WHERE applied = 1").rows) applied.insert(std::get<std::string>(r[0]));
+    for(auto& p : list(dir)) std::cout << (applied.contains(p.filename().string()) ? "applied  " : "pending  ") << p.filename().string() << '\n';
+  } else {
+    std::cerr << "usage: generate <name> [--allow-destructive] | apply | status\n";
+    return 2;
+  }
+  return 0;
+} catch(const std::exception& e) {
+  std::cerr << "error: " << e.what() << '\n';
+  return 1;
+}
+
+} // namespace orm::migrate::detail
