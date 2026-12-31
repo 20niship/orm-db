@@ -28,7 +28,7 @@ jobs:
           - name: mariadb
             image: mariadb:11.8
             health: healthcheck.sh --connect --innodb_initialized
-            client: libmariadb-dev
+            client: libmariadb-dev mariadb-client
             cxxflags: ""
           - name: mysql
             image: mysql:8.4
@@ -39,7 +39,7 @@ jobs:
           - name: asan-ubsan
             image: mariadb:11.8
             health: healthcheck.sh --connect --innodb_initialized
-            client: libmariadb-dev
+            client: libmariadb-dev mariadb-client
             cxxflags: -fsanitize=address,undefined -fno-sanitize-recover=all -g
     services:
       postgres:
@@ -71,6 +71,9 @@ jobs:
       ORM_TEST_MYSQL_HOST: mysql
       ORM_TEST_MYSQL_USER: orm
       ORM_TEST_MYSQL_PASSWORD: orm-ci-only
+      ORM_TEST_PG_DML: host=postgres user=orm_dml password=orm-ci-only dbname=orm_test
+      ORM_TEST_MYSQL_DML_USER: orm_dml
+      ORM_TEST_MYSQL_DML_PASSWORD: orm-ci-only
     steps:
       - name: Install packages
         run: |
@@ -120,6 +123,19 @@ jobs:
           } | mysql -h mysql -uroot
           echo "ORM_TEST_MYSQL_CA=$PWD/ca.pem" >> "$GITHUB_ENV"
           echo "ORM_TEST_MYSQL_WRONG_HOST=$(getent ahostsv4 mysql | awk 'NR==1{print $1}')" >> "$GITHUB_ENV"
+      # T-22: DDL の権限がないユーザー。
+      - name: Create DML-only users
+        env:
+          PGPASSWORD: orm-ci-only
+          MYSQL_PWD: orm-ci-only
+        run: |
+          psql -h postgres -U orm -d orm_test -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE orm_dml LOGIN PASSWORD 'orm-ci-only'" -c "GRANT USAGE ON SCHEMA public TO orm_dml"
+          # MariaDB の client はサーバー証明書を検証するので、用意の接続では TLS を使わない。
+          if [ "${{ matrix.name }}" = mysql ]; then client=mysql; else client="mariadb --skip-ssl"; fi
+          $client -h mysql -uroot -e "
+            CREATE USER 'orm_dml'@'%' IDENTIFIED BY 'orm-ci-only';
+            GRANT SELECT, INSERT, UPDATE, DELETE ON orm_test.* TO 'orm_dml'@'%';"
       - name: Configure
         run: >-
           cmake -S . -B build -G Ninja
@@ -142,6 +158,9 @@ jobs:
       ORM_TEST_MYSQL_PASSWORD: orm-ci-only
       # 証明書の名前は 127.0.0.1 だけなので、"localhost" での接続はホスト名の不一致になる。
       # MariaDB の client は "localhost" を unix socket にするので "localhost." を使う。
+      ORM_TEST_PG_DML: host=127.0.0.1 port=5432 user=orm_dml dbname=orm_test
+      ORM_TEST_MYSQL_DML_USER: orm_dml
+      ORM_TEST_MYSQL_DML_PASSWORD: orm-ci-only
       ORM_TEST_PG_WRONG_HOST: localhost
       ORM_TEST_MYSQL_WRONG_HOST: localhost.
     steps:
@@ -160,6 +179,8 @@ jobs:
           LC_ALL=en_US.UTF-8 "$bin/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -w start \
             -o "-p 5432 -k /tmp -c listen_addresses=127.0.0.1 -c ssl=on -c ssl_cert_file=$RUNNER_TEMP/certs/server.pem -c ssl_key_file=$RUNNER_TEMP/certs/server.key"
           "$bin/createdb" -h 127.0.0.1 -U orm orm_test
+          "$bin/psql" -h 127.0.0.1 -U orm -d orm_test -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE orm_dml LOGIN" -c "GRANT USAGE ON SCHEMA public TO orm_dml"
       - name: Start MariaDB
         run: |
           prefix="$(brew --prefix mariadb)"
@@ -172,7 +193,10 @@ jobs:
             CREATE DATABASE orm_test;
             CREATE USER 'orm'@'127.0.0.1' IDENTIFIED BY 'orm-ci-only', 'orm'@'localhost' IDENTIFIED BY 'orm-ci-only';
             GRANT ALL ON orm_test.* TO 'orm'@'127.0.0.1';
-            GRANT ALL ON orm_test.* TO 'orm'@'localhost';"
+            GRANT ALL ON orm_test.* TO 'orm'@'localhost';
+            CREATE USER 'orm_dml'@'127.0.0.1' IDENTIFIED BY 'orm-ci-only', 'orm_dml'@'localhost' IDENTIFIED BY 'orm-ci-only';
+            GRANT SELECT, INSERT, UPDATE, DELETE ON orm_test.* TO 'orm_dml'@'127.0.0.1';
+            GRANT SELECT, INSERT, UPDATE, DELETE ON orm_test.* TO 'orm_dml'@'localhost';"
       - name: Configure
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix mariadb-connector-c)/lib/pkgconfig"

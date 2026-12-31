@@ -110,9 +110,11 @@ if(ORM_BUILD_TESTS)
 
   add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_types.cpp tests/test_query.cpp tests/test_tls.cpp
     tests/test_review.cpp tests/test_strategy.cpp tests/test_relation.cpp tests/test_rollback.cpp
-    tests/test_primary_key.cpp tests/test_circular.cpp tests/test_insert.cpp)
+    tests/test_primary_key.cpp tests/test_circular.cpp tests/test_insert.cpp
+    tests/test_migration_safety.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(orm_test PRIVATE "ORM_TEST_FIXTURES=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
   if(NOT ORM_WITH_POSTGRES)
     # ? 変換は libpq に依存しないので、driver が無効でもテストする。
     target_sources(orm_test PRIVATE src/drv/postgres/placeholders.cpp)
