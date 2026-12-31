@@ -59,6 +59,14 @@ template <class T> struct Assign {
   Value value;
 };
 
+namespace detail {
+// 暗黙変換で値が変わる組み合わせ (1.5 -> 1、int64 -> int32、2 -> true)。整数リテラル (int) は許す。
+template <class A, class V>
+concept lossy = std::is_arithmetic_v<A> && std::is_arithmetic_v<V> &&
+                ((std::is_floating_point_v<A> && std::is_integral_v<V>) || (std::is_same_v<V, bool> && !std::is_same_v<A, bool>) ||
+                 (std::is_integral_v<A> && std::is_integral_v<V> && std::numeric_limits<A>::digits > std::max(std::numeric_limits<V>::digits, std::numeric_limits<int>::digits)));
+} // namespace detail
+
 template <std::meta::info M> struct Col {
   using Model = [:std::meta::parent_of(M):];
   using Field = [:std::meta::type_of(M):];
@@ -76,6 +84,12 @@ template <std::meta::info M> struct Col {
   Expr<Model> operator<=(const V& v) const { return cmp(" <= ", v); }
   Expr<Model> operator>(const V& v) const { return cmp(" > ", v); }
   Expr<Model> operator>=(const V& v) const { return cmp(" >= ", v); }
+  template <detail::lossy<V> A> Expr<Model> operator==(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator!=(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator<(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator<=(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator>(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator>=(A) const = delete;
 
   Expr<Model> in(const std::vector<V>& values) const {
     Expr<Model> e;
@@ -114,6 +128,7 @@ template <std::meta::info M> struct Col {
   Order<Model> asc() const { return {name, false}; }
   Order<Model> desc() const { return {name, true}; }
   Assign<Model> set(const Field& v) const { return {name, to_value(v)}; }
+  template <detail::lossy<V> A> Assign<Model> set(A) const = delete;
 
 private:
   static std::string escape(std::string_view s) {

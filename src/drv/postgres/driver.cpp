@@ -30,7 +30,8 @@ PostgresDriver::~PostgresDriver() {
 }
 
 Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
-  const std::string text = params.empty() ? std::string(sql) : to_dollar_placeholders(sql);
+  // bind 値がなくても `??` を `?` にする。
+  const std::string text = to_dollar_placeholders(sql);
   std::vector<std::string> storage(params.size());
   std::vector<const char*> values(params.size(), nullptr);
   std::vector<int> lengths(params.size(), 0), formats(params.size(), 0);
@@ -62,6 +63,8 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
     const char* msg = PQresultErrorField(res.get(), PG_DIAG_MESSAGE_PRIMARY);
     throw Error(std::string("postgres: ") + (msg ? msg : PQerrorMessage(conn_)));
   }
+  // 文が失敗した transaction の COMMIT は、エラーにならず rollback になる。
+  if(std::string_view(PQcmdStatus(res.get())) == "ROLLBACK" && sql == "COMMIT") throw Error("postgres: transaction was aborted by an earlier error; COMMIT rolled it back");
   Rows out;
   const int n = PQnfields(res.get());
   for(int c = 0; c < n; ++c) out.columns.emplace_back(PQfname(res.get(), c));

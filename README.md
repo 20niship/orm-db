@@ -363,7 +363,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 6 件、うち doctest 26 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 の変更は CI で未確認である。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 7 件、うち doctest 33 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 の変更は CI で未確認である。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -376,6 +376,7 @@ cmake --build build && ctest --test-dir build
 | `Decimal` の 18 桁の比較と合計 | 3 DB で一致 |
 | migration: enum の列挙子の追加と削除、文字列から enum / UUID への型変更、列名指定、複合 index の追加・rename・削除 | 3 DB で成功 |
 | 別テーブルの列、型違いの値、実行時文字列の生SQL、複合 index の未知の列名 | コンパイルエラーになる (CTest) |
+| `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
@@ -389,7 +390,10 @@ cmake --build build && ctest --test-dir build
 
 - phase 1 の型と migration は、本物の MySQL サーバーと Linux では未確認である。
 - `migrate::apply()` は transaction 内では例外になる。
-- 整数や浮動小数の列との比較は C++ の暗黙変換を受け付ける (`col<^^User::id> == 1.5` は切り捨てられる)。
+- 値が変わる数値の変換 (`col<^^User::id> == 1.5`、`int64_t` の値と `int` の列の比較や `set`) はコンパイルエラーになる。
+- 文字列の `==`、unique 制約、`like` の大文字小文字の扱いは DB で異なる。MySQL / MariaDB の既定の照合順序は `==` と unique でも区別しない。
+- PostgreSQL は文が失敗した transaction を続けられない。例外を握りつぶして進んでも `transaction()` は最後に例外を投げる。失敗を許す場合は内側の `transaction()` で囲む。
+- MySQL / MariaDB は deadlock で transaction 全体を rollback する。transaction 内で例外を握りつぶさない。
 - 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
 - DB を手で変更したずれ (drift) は、phase 5 まで検出できない。
 - MySQL の `insert` は、phase 4 まで DB の DEFAULT 値を返さない。
