@@ -9,7 +9,8 @@
 
 namespace orm::migrate::detail {
 
-int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::function<std::unique_ptr<Driver>()>& connect, const std::filesystem::path& dir) try {
+int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::function<std::unique_ptr<Driver>()>& connect, const CliOptions& options) try {
+  const std::filesystem::path& dir = options.dir;
   const std::string_view cmd = argc > 1 ? argv[1] : "";
   if(cmd == "generate" && argc > 2) {
     const bool force = argc > 3 && std::string_view(argv[3]) == "--allow-destructive";
@@ -51,8 +52,13 @@ int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::f
     for(auto& s : result.differences) std::cout << s << '\n';
     if(!result.differences.empty()) return 1;
     std::cout << "no drift\n";
+  } else if(cmd == "seed" && argc == 2) {
+    if(!options.seed) throw Error("no seed function: pass {.seed = ...} to cli()");
+    Db db(connect());
+    db.transaction([&] { options.seed(db); });
+    std::cout << "seeded\n";
   } else {
-    std::cerr << "usage: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status | pull <dir> | baseline [--allow-drift] | drift\n";
+    std::cerr << "usage: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status | pull <dir> | baseline [--allow-drift] | drift | seed\n";
     return 2;
   }
   return 0;
