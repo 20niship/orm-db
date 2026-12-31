@@ -33,6 +33,10 @@ orm_library(core
   src/drv/mysql/ddl.cpp
   src/drv/postgres/ddl.cpp
   src/drv/sqlite/ddl.cpp
+  src/drv/mysql/introspect.cpp
+  src/drv/postgres/introspect.cpp
+  src/drv/sqlite/introspect.cpp
+  src/orm/introspect/catalog.cpp
   src/orm/migrate/cli.cpp
   src/orm/migrate/ddl.cpp
   src/orm/migrate/diff.cpp

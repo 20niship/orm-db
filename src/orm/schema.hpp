@@ -115,6 +115,7 @@ struct Column {
   int precision = 0, scale = 0;      // Decimal
   std::vector<std::string> values{}; // enum の列挙子の名前
   bool composite = false;            // 複合 index の列 (diff が設定する。保存しない)
+  std::string db_type{};             // introspect で、対応する型がない列の DB の型 (保存しない)
 };
 struct IndexDef {
   std::vector<std::string> columns;
