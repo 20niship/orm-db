@@ -41,4 +41,33 @@ Rows Db::run(const Frag& f) {
   return run(sql, params);
 }
 
+Frag Db::insert_frag(const char* table, const std::vector<const char*>& cols, const std::vector<Value>& values) const {
+  Frag f;
+  f.add("INSERT INTO ").id(table);
+  if(cols.empty()) {
+    f.add(dialect() == Dialect::mysql ? " () VALUES ()" : " DEFAULT VALUES");
+    return f;
+  }
+  for(std::size_t i = 0; i < cols.size(); ++i) f.add(i ? ", " : " (").id(cols[i]);
+  f.add(") VALUES ");
+  for(std::size_t i = 0; i < values.size(); ++i) {
+    f.add(i % cols.size() ? ", " : i ? "), (" : "(").val(values[i]);
+  }
+  f.add(")");
+  return f;
+}
+
+std::size_t Db::byte_size(const std::vector<Value>& values) {
+  std::size_t n = 0;
+  for(auto& v : values) {
+    if(auto* s = std::get_if<std::string>(&v))
+      n += s->size();
+    else if(auto* b = std::get_if<Blob>(&v))
+      n += b->size();
+    else
+      n += sizeof(std::int64_t);
+  }
+  return n;
+}
+
 } // namespace orm

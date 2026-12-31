@@ -55,6 +55,8 @@ struct Driver {
   virtual Rows exec(std::string_view sql, std::span<const Value> params = {}) = 0;
   virtual Dialect dialect() const = 0;
   virtual bool ok() const { return true; }
+  // 1 文で bind できる値の数の上限。
+  virtual std::size_t max_params() const { return 65535; }
 };
 
 std::string quote_ident(Dialect d, std::string_view name);

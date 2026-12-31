@@ -240,32 +240,16 @@ public:
 
   // 挿入して、DB が採番・補完した値を含む行を返す (MySQL は自動採番 id のみ補完)。
   template <class T> T insert(T row) {
-    Frag cols, vals;
-    bool first = true, id_omitted = false;
-    template for(constexpr auto m : members<T>()) {
-      using F = [:std::meta::type_of(m):];
-      static constexpr auto c = detail::describe(m);
-      bool omit = false;
-      if constexpr(c.auto_inc) omit = id_omitted = row.[:m:] == 0;
-      if constexpr(unwrap_optional<F>::nullable) omit = omit || (c.def[0] != '\0' && !row.[:m:]);
-      if(!omit) {
-        cols.add(first ? "" : ", ").id(c.name);
-        vals.add(first ? "" : ", ").val(to_value(row.[:m:]));
-        first = false;
-      }
-    }
-    Frag f;
-    f.add("INSERT INTO ").id(table_name<T>);
-    if(first)
-      f.add(dialect() == Dialect::mysql ? " () VALUES ()" : " DEFAULT VALUES");
-    else
-      f.add(" (").add(cols).add(") VALUES (").add(vals).add(")");
+    std::vector<const char*> cols;
+    std::vector<Value> values;
+    insert_values(row, cols, values);
+    Frag f = insert_frag(table_name<T>, cols, values);
     if(dialect() == Dialect::mysql) {
       Rows r = run(f);
       template for(constexpr auto m : members<T>()) {
         static constexpr auto c = detail::describe(m);
         if constexpr(c.auto_inc)
-          if(id_omitted) row.[:m:] = static_cast<typename[:std::meta::type_of(m):]>(r.last_id);
+          if(row.[:m:] == 0) row.[:m:] = static_cast<typename[:std::meta::type_of(m):]>(r.last_id);
       }
       return row;
     }
@@ -273,9 +257,38 @@ public:
     return detail::read_row<T>(run(f).rows.at(0));
   }
 
+  // 複数行の VALUES でまとめて挿入する。全体が 1 transaction。
   template <class T> void insert_many(const std::vector<T>& rows) {
+    if(rows.empty()) return;
+    // MySQL の max_allowed_packet を超えないように、文字列と Blob の量でも分割する。
+    constexpr std::size_t max_bytes = 4 << 20;
     transaction([&] {
-      for(auto& r : rows) insert(r);
+      std::vector<const char*> cols, next_cols;
+      std::vector<Value> values, next;
+      std::size_t bytes = 0;
+      const auto flush = [&] {
+        if(values.empty()) return;
+        run(insert_frag(table_name<T>, cols, values));
+        values.clear();
+        bytes = 0;
+      };
+      for(const auto& row : rows) {
+        next_cols.clear();
+        next.clear();
+        insert_values(row, next_cols, next);
+        if(next_cols.empty()) { // 全列を省く行は VALUES に並べられない
+          flush();
+          run(insert_frag(table_name<T>, next_cols, next));
+          continue;
+        }
+        const std::size_t size = byte_size(next);
+        // 自動採番や DEFAULT で省く列が変わる行は、別の文にする。
+        if(next_cols != cols || values.size() + next.size() > driver_->max_params() || bytes + size > max_bytes) flush();
+        cols = next_cols;
+        values.insert(values.end(), next.begin(), next.end());
+        bytes += size;
+      }
+      flush();
     });
   }
 
@@ -358,6 +371,24 @@ public:
   }
 
 private:
+  // INSERT する列と値。0 の自動採番と、DEFAULT を持つ列の nullopt は省く。
+  template <class T> static void insert_values(const T& row, std::vector<const char*>& cols, std::vector<Value>& values) {
+    template for(constexpr auto m : members<T>()) {
+      using F = [:std::meta::type_of(m):];
+      static constexpr auto c = detail::describe(m);
+      bool omit = false;
+      if constexpr(c.auto_inc) omit = row.[:m:] == 0;
+      if constexpr(unwrap_optional<F>::nullable) omit = omit || (c.def[0] != '\0' && !row.[:m:]);
+      if(!omit) {
+        cols.push_back(c.name);
+        values.push_back(to_value(row.[:m:]));
+      }
+    }
+  }
+  // values は cols.size() 個ごとに 1 行。cols が空なら全列が DEFAULT の 1 行。
+  Frag insert_frag(const char* table, const std::vector<const char*>& cols, const std::vector<Value>& values) const;
+  static std::size_t byte_size(const std::vector<Value>& values);
+
   template <class... A> Rows raw(std::string_view sql, const A&... args) {
     const std::vector<Value> params{make_value(args)...};
     return run(sql, params);

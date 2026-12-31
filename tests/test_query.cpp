@@ -73,3 +73,36 @@ TEST_CASE("on_query は SQL・行数・失敗を通知し、bind 値を含まな
     }
   }
 }
+
+TEST_CASE("insert_many は複数行 VALUES を bind 上限で分割し、1 transaction で入れる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      reset(db, backend.name);
+      const auto a = db.insert(Author{0, "a@example.com", "a", Role::member});
+      // 1 行 3 個なので、この件数は 1 文の bind 上限を超える。
+      const int n = static_cast<int>(db.driver().max_params() / 3) + 1000;
+      std::vector<Article> rows;
+      for(int i = 0; i < n; ++i) rows.push_back({0, a.id, "t", i});
+      int inserts = 0, commits = 0;
+      db.on_query = [&](const orm::QueryEvent& e) {
+        inserts += e.sql.starts_with("INSERT");
+        commits += e.sql == "COMMIT";
+      };
+      db.insert_many(rows);
+      CHECK(inserts > 1);
+      CHECK(inserts < 10);
+      CHECK(commits == 1);
+      CHECK(db.from<Article>().count() == n);
+
+      // id を指定する行と省く行が混ざってもよい。
+      db.insert_many(std::vector<Article>{{0, a.id, "auto", 0}, {10000000, a.id, "fixed", 0}});
+      CHECK(db.from<Article>().where(col<^^Article::id> == 10000000).first()->title == "fixed");
+
+      // 後ろの分割で失敗しても、前の行は残らない。
+      rows.back().author_id = a.id + 100;
+      CHECK_THROWS_AS(db.insert_many(rows), orm::ForeignKeyViolation);
+      CHECK(db.from<Article>().count() == n + 2);
+    }
+  }
+}

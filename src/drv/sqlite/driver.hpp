@@ -14,6 +14,8 @@ public:
 
   Dialect dialect() const override { return Dialect::sqlite; }
 
+  std::size_t max_params() const override { return static_cast<std::size_t>(sqlite3_limit(db_, SQLITE_LIMIT_VARIABLE_NUMBER, -1)); }
+
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:
