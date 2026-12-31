@@ -33,6 +33,21 @@ bool is_column(const Token& t, std::string_view column) {
   return t.kind == Token::word && std::ranges::equal(t.text, column, {}, {}, lower);
 }
 
+// MySQL の文字列の "\x" が表す文字。読み違えると、別の DEFAULT になる。
+std::string unescape(char c) {
+  switch(c) {
+    case '0': return std::string(1, '\0');
+    case 'b': return "\b";
+    case 'n': return "\n";
+    case 'r': return "\r";
+    case 't': return "\t";
+    case 'Z': return "\x1a";
+    case '%': return "\\%"; // LIKE 用で、backslash も残る
+    case '_': return "\\_";
+    default: return std::string(1, c);
+  }
+}
+
 // 括弧、PostgreSQL の cast (::type)、MySQL の文字集合の指定 (_utf8mb4'..') を除く。
 std::vector<Token> simplify(const std::vector<Token>& in) {
   std::vector<Token> out;
@@ -91,7 +106,7 @@ std::vector<Token> tokenize(std::string_view sql, Dialect d) {
       std::string value;
       for(++i; i < sql.size(); ++i) {
         if(backslash && c == '\'' && sql[i] == '\\' && i + 1 < sql.size()) {
-          value += sql[++i];
+          value += unescape(sql[++i]);
         } else if(sql[i] != close) {
           value += sql[i];
         } else if(at(i + 1) == close && c != '[') {
@@ -160,8 +175,8 @@ std::optional<Default> parse_default(Dialect d, std::string_view sql, bool numer
   while(t.size() > 1 && is(t.front(), "(") && is(t.back(), ")")) t = {t.begin() + 1, t.end() - 1};
   if(t.empty()) return Default{};
 
-  // "-12.50" の形の数値。末尾の 0 は落として比べられるようにする。
-  const auto as_number = [](std::string_view s) -> std::optional<Default> {
+  // "-12.50" の形の数値。数値の列では、末尾の 0 を落として比べられるようにする (文字列の列では値が変わる)。
+  const auto as_number = [numeric_column](std::string_view s) -> std::optional<Default> {
     std::string out;
     std::size_t i = 0;
     if(i < s.size() && (s[i] == '-' || s[i] == '+')) out += s[i] == '-' ? "-" : "", ++i;
@@ -176,7 +191,7 @@ std::optional<Default> parse_default(Dialect d, std::string_view sql, bool numer
       out += s[i];
     }
     if(!digits) return std::nullopt;
-    if(point) {
+    if(point && numeric_column) {
       while(out.ends_with('0')) out.pop_back();
       if(out.ends_with('.')) out.pop_back();
     }
@@ -243,10 +258,15 @@ void warn(Report& r, const std::string& what, std::string_view table, std::strin
   r.warnings.push_back(what + ": " + printable(table) + (name.empty() ? "" : "." + printable(name)));
 }
 
+void lose(Report& r, const std::string& what, std::string_view table, std::string_view name) {
+  warn(r, what, table, name);
+  r.lost.push_back(r.warnings.back());
+}
+
 void add_index(Report& r, Table& t, const std::vector<std::string>& columns, bool unique, const std::string& name) {
   std::string expected = (unique ? "uq_" : "ix_") + t.name;
   for(auto& column : columns) {
-    if(!find(t, column)) return warn(r, "index on an unread column is skipped", t.name, name);
+    if(!find(t, column)) return lose(r, "index on an unread column is skipped", t.name, name);
     expected += "_" + column;
   }
   if(columns.size() == 1) {
@@ -264,8 +284,8 @@ void add_index(Report& r, Table& t, const std::vector<std::string>& columns, boo
 
 void add_foreign_key(Report& r, Table& t, const std::string& column, const std::string& ref_table, const std::string& ref_column, OnDelete on_delete, const std::string& name) {
   Column* c = find(t, column);
-  if(!c) return warn(r, "foreign key on an unread column is skipped", t.name, column);
-  if(!c->ref_table.empty()) return warn(r, "only one foreign key per column is supported", t.name, column);
+  if(!c) return lose(r, "foreign key on an unread column is skipped", t.name, column);
+  if(!c->ref_table.empty()) return lose(r, "only one foreign key per column is supported", t.name, column);
   c->ref_table = ref_table;
   c->ref_column = ref_column;
   c->on_delete = on_delete;

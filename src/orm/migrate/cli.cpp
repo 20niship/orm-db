@@ -37,7 +37,8 @@ int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::f
     auto report = introspect::read(db);
     const std::string text = introspect::header(report.schema, db.dialect(), report.warnings);
     std::filesystem::create_directories(argv[2]);
-    std::ofstream file(out, std::ios::binary);
+    // noreplace は、この間に作られたファイルや、リンク先がない symlink への書き込みも拒否する。
+    std::ofstream file(out, std::ios::binary | std::ios::noreplace);
     file << text;
     if(!file.flush()) throw Error("cannot write " + out.string());
     for(auto& w : report.warnings) std::cerr << "warning: " << w << '\n';

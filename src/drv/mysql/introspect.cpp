@@ -139,6 +139,8 @@ Report read_mysql(Db& db) {
         if(Column* c = detail::find(*t, column)) c->pk = true;
     } else if(!unique && columns.size() == 1 && (name.starts_with("fk_") || fk_names.contains({table, name}))) {
       // FK を外しても自動の index は残る (migration が作る FK の名前は fk_ で始まる)。
+      // 名前だけでは利用者の index と区別できないので、FK も ORM の命名もない場合は知らせる。
+      if(!fk_names.contains({table, name}) && name != "fk_" + table + "_" + columns[0]) detail::warn(r, "index named like a foreign key is skipped", table, name);
       continue;
     } else if(!plain) {
       detail::warn(r, "prefix, expression or non-btree index is skipped", table, name);

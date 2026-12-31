@@ -124,6 +124,12 @@ TEST_CASE("T-23: DEFAULT は定数だけを解析し、SQL の式は持ち込ま
   CHECK(round(orm::Dialect::mysql, "current_timestamp(6)", false) == "CURRENT_TIMESTAMP(6)");
   CHECK(round(orm::Dialect::mysql, R"('a\'b\\')", false) == R"('a''b\\')");
   CHECK(round(orm::Dialect::sqlite, R"('a\')", false) == R"('a\')");
+  // 文字列の列では、数値の表記を変えると値が変わる。
+  CHECK(round(orm::Dialect::sqlite, "1.50", false) == "1.50");
+  CHECK(round(orm::Dialect::sqlite, "1.50", true) == "1.5");
+  // MySQL の escape は文字にする。制御文字になるものは書き出さない。
+  CHECK(round(orm::Dialect::mysql, R"('a\nb')", false) == "rejected");
+  CHECK(round(orm::Dialect::mysql, R"('a\%')", false) == R"('a\\%')");
   for(const char* sql : {"'a' || (SELECT x FROM y)", "1); DROP TABLE t; --", "abs(1)", "'a'::text || 'b'", "0, evil INTEGER", "current_timestamp ON UPDATE x", "'a\nb'"}) {
     CAPTURE(sql);
     CHECK(round(orm::Dialect::sqlite, sql, false) == "rejected");
@@ -331,6 +337,47 @@ TEST_CASE("baseline は既存の DB のデータとスキーマを変えない")
   }
 }
 
+TEST_CASE("baseline は、SQLite のテーブル作り直しで失われる項目があると失敗する") {
+  for(const auto& backend : test::backends()) {
+    if(std::string_view(backend.name) != "sqlite") continue;
+    orm::Db db(backend.connect());
+    drop_all(db);
+    test::Migrations m(db, "lossy", {"Person"});
+    REQUIRE(orm::migrate::generate(m.dir, "init", orm::schema_of<legacy::Person>(), db.dialect()));
+    const std::string create = R"(CREATE TABLE "Person" ("id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, "name" VARCHAR(64) NOT NULL)";
+    struct Lossy {
+      const char* expected;
+      std::vector<std::string> statements;
+    };
+    const Lossy cases[] = {
+      {"trigger", {create + ")", R"(CREATE TRIGGER "tr" AFTER INSERT ON "Person" BEGIN SELECT 1; END)"}},
+      {"partial index", {create + ")", R"(CREATE INDEX "part" ON "Person" ("name") WHERE "name" <> '')"}},
+      {"generated or hidden column", {create + R"(, "g" TEXT AS ("name")))"}},
+      {"unsupported CHECK", {create + R"(, CHECK (length("name") > 0)))"}},
+      {"COLLATE", {create + " COLLATE NOCASE)"}},
+      {"STRICT", {R"(CREATE TABLE "Person" ("id" INTEGER NOT NULL PRIMARY KEY, "name" TEXT NOT NULL) STRICT)"}},
+    };
+    for(auto& [expected, statements] : cases) {
+      CAPTURE(expected);
+      drop_all(db);
+      for(auto& statement : statements) db.run(statement);
+      CHECK_THROWS_WITH_AS(orm::migrate::baseline(db, m.dir), doctest::Contains(expected), orm::Error);
+      CHECK_FALSE(orm::introspect::read(db).has_history);
+    }
+  }
+}
+
+TEST_CASE("MySQL の fk_ で始まる index を読み飛ばすときは警告する") {
+  for(const auto& backend : test::backends()) {
+    if(std::string_view(backend.name) != "mysql") continue;
+    orm::Db db(backend.connect());
+    drop_all(db);
+    test::Migrations m(db, "fkindex", {"Person"});
+    db.run("CREATE TABLE `Person` (id BIGINT, KEY fk_custom (id))");
+    CHECK(mentions(orm::introspect::read(db).warnings, "fk_custom"));
+  }
+}
+
 TEST_CASE("pull コマンドは、ファイルを書き出し、既存のファイルを上書きしない") {
   for(const auto& backend : test::backends()) {
     SUBCASE(backend.name) {
@@ -346,6 +393,11 @@ TEST_CASE("pull コマンドは、ファイルを書き出し、既存のファ�
       std::ofstream(out / "models.hpp") << "edited";
       CHECK(cli(backend.connect, db.dialect(), {"pull", out.string()}, {}) == 1);
       CHECK(slurp(out / "models.hpp") == "edited");
+      // リンク先のない symlink をたどって、別の場所にファイルを作らない。
+      std::filesystem::remove(out / "models.hpp");
+      std::filesystem::create_symlink(out / "elsewhere", out / "models.hpp");
+      CHECK(cli(backend.connect, db.dialect(), {"pull", out.string()}, {}) == 1);
+      CHECK_FALSE(std::filesystem::exists(out / "elsewhere"));
       std::filesystem::remove_all(out);
     }
   }

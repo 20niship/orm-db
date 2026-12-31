@@ -289,7 +289,10 @@ std::string baseline(Db& db, const std::filesystem::path& dir, bool allow_drift)
   const auto report = introspect::read(db);
   if(report.has_history) require_empty();
   if(!allow_drift) {
-    const auto differences = introspect::compare(parse(read(local.front() / "schema.snapshot")), report.schema, db.dialect());
+    auto differences = introspect::compare(parse(read(local.front() / "schema.snapshot")), report.schema, db.dialect());
+    // SQLite はテーブルを作り直して変更するので、読めない項目は後の migration で黙って消える。
+    if(db.dialect() == Dialect::sqlite)
+      for(auto& s : report.lost) differences.push_back("a table rebuild would drop it: " + s);
     if(!differences.empty()) {
       std::string msg = "the database differs from " + name + " (use --allow-drift to mark it applied anyway):";
       for(auto& s : differences) msg += "\n  " + s;

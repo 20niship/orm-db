@@ -13,6 +13,7 @@ namespace orm::introspect {
 struct Report {
   Schema schema;                     // _orm_migrations は含まない
   std::vector<std::string> warnings; // 読み取れなかった項目など
+  std::vector<std::string> lost;     // warnings のうち、SQLite のテーブル作り直しで失われるもの
   bool has_history = false;          // _orm_migrations があるか
 };
 // 現在の schema (PostgreSQL) / database (MySQL) のテーブルを読む。SELECT だけを実行する。
@@ -55,6 +56,8 @@ void add_foreign_key(Report& r, Table& t, const std::string& column, const std::
 Table* find(Report& r, std::string_view table);
 Column* find(Table& t, std::string_view column);
 void warn(Report& r, const std::string& what, std::string_view table, std::string_view name = {});
+// warn して、lost にも入れる。
+void lose(Report& r, const std::string& what, std::string_view table, std::string_view name = {});
 
 } // namespace detail
 } // namespace orm::introspect

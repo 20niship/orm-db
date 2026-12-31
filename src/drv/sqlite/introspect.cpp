@@ -45,6 +45,8 @@ void read_definition(Report& r, Table& t, const std::string& sql) {
   const auto tokens = detail::tokenize(sql, Dialect::sqlite);
   for(std::size_t i = 0; i < tokens.size(); ++i) {
     if(tokens[i].kind != Token::word) continue;
+    const bool on_conflict = tokens[i].text == "conflict" && i > 0 && tokens[i - 1].text == "on";
+    if(tokens[i].text == "collate" || tokens[i].text == "deferrable" || on_conflict) detail::lose(r, "COLLATE, ON CONFLICT or DEFERRABLE is not read", t.name);
     if(tokens[i].text == "autoincrement") {
       for(auto& c : t.columns)
         if(c.pk) c.auto_inc = true;
@@ -71,7 +73,7 @@ void read_definition(Report& r, Table& t, const std::string& sql) {
       }
       if(known) break;
     }
-    if(!known) detail::warn(r, "unsupported CHECK is skipped", t.name);
+    if(!known) detail::lose(r, "unsupported CHECK is skipped", t.name);
   }
 }
 
@@ -81,7 +83,7 @@ void read_table(Report& r, Table& t, Db& db, bool without_rowid) {
     Column c;
     c.name = text(row[0]);
     if(number(row[5]) != 0) {
-      detail::warn(r, "generated or hidden column is skipped", t.name, c.name);
+      detail::lose(r, "generated or hidden column is skipped", t.name, c.name);
       continue;
     }
     set_type(c, text(row[1]));
@@ -101,7 +103,7 @@ void read_table(Report& r, Table& t, Db& db, bool without_rowid) {
     const std::string name = text(row[0]);
     if(text(row[2]) == "pk") continue;
     if(number(row[3]) != 0) {
-      detail::warn(r, "partial index is skipped", t.name, name);
+      detail::lose(r, "partial index is skipped", t.name, name);
       continue;
     }
     std::vector<std::string> columns;
@@ -113,7 +115,7 @@ void read_table(Report& r, Table& t, Db& db, bool without_rowid) {
     if(plain)
       detail::add_index(r, t, columns, number(row[1]) != 0, name);
     else
-      detail::warn(r, "index with an expression, DESC or COLLATE is skipped", t.name, name);
+      detail::lose(r, "index with an expression, DESC or COLLATE is skipped", t.name, name);
   }
 }
 
@@ -123,7 +125,7 @@ void read_foreign_keys(Report& r, Table& t, Db& db) {
     const auto parts = std::ranges::count_if(keys.rows, [&](auto& other) { return number(other[0]) == number(row[0]); });
     const std::string column = text(row[3]), ref = text(row[2]);
     if(parts != 1) {
-      detail::warn(r, "composite foreign key is skipped", t.name, column);
+      detail::lose(r, "composite foreign key is skipped", t.name, column);
       continue;
     }
     std::string ref_column = text(row[4]);
@@ -135,12 +137,12 @@ void read_foreign_keys(Report& r, Table& t, Db& db) {
       for(auto& c : target->columns)
         if(c.pk) ref_column = c.name;
     if(!target || !detail::find(*target, ref_column)) {
-      detail::warn(r, "foreign key to an unread column is skipped", t.name, column);
+      detail::lose(r, "foreign key to an unread column is skipped", t.name, column);
       continue;
     }
     const std::string action = text(row[6]);
-    if(text(row[5]) != "NO ACTION") detail::warn(r, "ON UPDATE is not supported", t.name, column);
-    if(action == "SET DEFAULT") detail::warn(r, "ON DELETE SET DEFAULT is not supported", t.name, column);
+    if(text(row[5]) != "NO ACTION") detail::lose(r, "ON UPDATE is not supported", t.name, column);
+    if(action == "SET DEFAULT") detail::lose(r, "ON DELETE SET DEFAULT is not supported", t.name, column);
     detail::add_foreign_key(r, t, column, target->name, ref_column,
                             action == "CASCADE"    ? OnDelete::cascade
                             : action == "SET NULL" ? OnDelete::set_null
@@ -154,7 +156,7 @@ void read_foreign_keys(Report& r, Table& t, Db& db) {
 
 Report read_sqlite(Db& db) {
   Report r;
-  for(auto& row : db.run("SELECT name, type, wr FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name").rows) {
+  for(auto& row : db.run("SELECT name, type, wr, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY name").rows) {
     const std::string name = text(row[0]), kind = text(row[1]);
     if(name == "_orm_migrations") {
       r.has_history = true;
@@ -162,12 +164,15 @@ Report read_sqlite(Db& db) {
       if(kind != "shadow") detail::warn(r, kind + " is skipped", name);
     } else {
       r.schema.push_back({name, {}, {}});
+      if(number(row[2]) != 0 || number(row[3]) != 0) detail::lose(r, "WITHOUT ROWID or STRICT is not read", name);
       read_table(r, r.schema.back(), db, number(row[2]) != 0);
     }
   }
   // 参照先の列を調べるので、全テーブルを読んだ後にする。
   for(auto& t : r.schema) read_foreign_keys(r, t, db);
-  for(auto& row : db.run("SELECT tbl_name, name FROM sqlite_schema WHERE type = 'trigger'").rows) detail::warn(r, "trigger is not read", text(row[0]), text(row[1]));
+  // view の trigger は、テーブルの作り直しでは消えない。
+  for(auto& row : db.run("SELECT tbl_name, name FROM sqlite_schema WHERE type = 'trigger'").rows)
+    (detail::find(r, text(row[0])) ? detail::lose : detail::warn)(r, "trigger is not read", text(row[0]), text(row[1]));
   return r;
 }
 

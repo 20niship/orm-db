@@ -172,6 +172,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 `drift` は、最後に適用した migration の snapshot と実 DB を、DB 上の表現 (列の型、NULL、DEFAULT、主キー、CHECK、FK、index) で比べる。違いがあれば表示して終了コード 1 を返す。DB は変えない。
 
 - 読むのは、PostgreSQL は現在の schema、MySQL は現在の database である。view、trigger、生成列、部分 index と式の index、複合 FK、`enum class` 以外の CHECK は読まずに警告し、drift で比べない。
+- SQLite はテーブルを作り直して変更するので、読まない項目 (trigger、生成列、部分 index と式の index、CHECK、複合 FK、`ON UPDATE`、`COLLATE`、`STRICT` など) がある DB の `baseline` は失敗する。`--allow-drift` で進めると、後の作り直しで失われる。
 - 対応する型がない列は `std::string` として書き出し、drift は型の違いとして報告する。読み書きできるとは限らない。
 - DEFAULT は数値、文字列、`true` / `false`、`CURRENT_TIMESTAMP` などの定数だけを書き出す。式は警告して省く。`default_sql` に式を書いた場合は、DB が式を書き換えるので drift が違いと判定することがある。
 - index と制約の名前は比べない。ORM の命名 (`uq_テーブル_列`、`fk_テーブル_列`、`ck_テーブル_列` など) と違う名前は警告する。その index や制約を削除する後の migration は失敗する。
