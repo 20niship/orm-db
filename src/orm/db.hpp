@@ -358,6 +358,8 @@ private:
       return std::string(std::string_view(a));
     else if constexpr(std::same_as<A, std::nullptr_t>)
       return std::monostate{};
+    else if constexpr(std::unsigned_integral<A>) // 列にはできないが bind はできる
+      return static_cast<std::int64_t>(a);
     else
       return to_value(a);
   }

@@ -1,13 +1,9 @@
 // C++26 reflection + annotation で構造体からスキーマを作る。
 #pragma once
-#include <concepts>
 #include <cstring>
-#include <limits>
 #include <meta>
-#include <optional>
-#include <type_traits>
 
-#include "orm/core.hpp"
+#include "orm/codec.hpp"
 
 namespace orm {
 
@@ -53,67 +49,6 @@ consteval Attr renamed_from(const char* s) {
 }
 consteval Attr table(const char* s) {
   return detail::with_text(Attr::table, s);
-}
-
-template <class T> struct unwrap_optional {
-  using type = T;
-  static constexpr bool nullable = false;
-};
-template <class T> struct unwrap_optional<std::optional<T>> {
-  using type = T;
-  static constexpr bool nullable = true;
-};
-
-enum class Type { boolean, int32, int64, real, text, blob };
-
-template <class F> consteval Type type_of_field() {
-  using V = typename unwrap_optional<F>::type;
-  if constexpr(std::same_as<V, bool>)
-    return Type::boolean;
-  else if constexpr(std::signed_integral<V> && sizeof(V) <= 4)
-    return Type::int32;
-  else if constexpr(std::signed_integral<V>)
-    return Type::int64;
-  else if constexpr(std::floating_point<V>)
-    return Type::real;
-  else if constexpr(std::same_as<V, std::string>)
-    return Type::text;
-  else if constexpr(std::same_as<V, Blob>)
-    return Type::blob;
-  else
-    static_assert(false, "unsupported column type (unsigned integers are not supported)");
-}
-
-template <class F> Value to_value(const F& v) {
-  if constexpr(unwrap_optional<F>::nullable) {
-    if(!v) return std::monostate{};
-    return to_value(*v);
-  } else if constexpr(std::integral<F>) {
-    return static_cast<std::int64_t>(v);
-  } else if constexpr(std::floating_point<F>) {
-    return static_cast<double>(v);
-  } else {
-    return Value(v);
-  }
-}
-
-template <class F> F from_value(const Value& v) {
-  if constexpr(unwrap_optional<F>::nullable) {
-    if(std::holds_alternative<std::monostate>(v)) return std::nullopt;
-    return from_value<typename unwrap_optional<F>::type>(v);
-  } else if constexpr(std::integral<F>) {
-    if(auto* i = std::get_if<std::int64_t>(&v)) {
-      if constexpr(!std::same_as<F, bool>)
-        if(*i < std::numeric_limits<F>::min() || *i > std::numeric_limits<F>::max()) throw Error("integer column out of range");
-      return static_cast<F>(*i);
-    }
-  } else if constexpr(std::floating_point<F>) {
-    if(auto* d = std::get_if<double>(&v)) return static_cast<F>(*d);
-    if(auto* i = std::get_if<std::int64_t>(&v)) return static_cast<F>(*i);
-  } else {
-    if(auto* p = std::get_if<F>(&v)) return *p;
-  }
-  if constexpr(!unwrap_optional<F>::nullable) throw Error("column type mismatch (or unexpected NULL)");
 }
 
 template <class T> consteval auto members() {
