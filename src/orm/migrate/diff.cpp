@@ -321,4 +321,29 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   return plan;
 }
 
+Plan down_diff(Schema old, const Schema& now, Dialect d) {
+  // 元の名前を now が再利用していると、逆向きの rename ができず、別の列やテーブルを削除してしまう。
+  for(auto& t : now) {
+    Table* o = nullptr;
+    for(auto& x : old)
+      if(x.name == t.name) o = &x;
+    if(!o && !t.renamed_from.empty()) {
+      for(auto& x : old)
+        if(x.name == t.renamed_from) o = &x;
+      if(o && find(now, t.renamed_from)) throw Error("the old name of a renamed table is reused: " + t.renamed_from);
+      if(o) o->renamed_from = t.name;
+    }
+    if(!o) continue;
+    for(auto& c : t.columns) {
+      if(c.renamed_from.empty() || o->find(c.name)) continue;
+      for(auto& oc : o->columns) {
+        if(oc.name != c.renamed_from) continue;
+        if(t.find(oc.name)) throw Error("the old name of a renamed column is reused: " + t.name + "." + oc.name);
+        oc.renamed_from = c.name;
+      }
+    }
+  }
+  return diff(now, old, d);
+}
+
 } // namespace orm::migrate

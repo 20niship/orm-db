@@ -13,6 +13,8 @@ namespace orm::migrate {
 namespace {
 
 constexpr std::string_view breakpoint = "\n--> statement-breakpoint\n";
+constexpr std::string_view destructive_mark = "\n-- destructive: ";
+constexpr std::string_view irreversible_mark = "\n-- irreversible: ";
 
 std::string read(const std::filesystem::path& p) {
   std::ifstream in(p, std::ios::binary);
@@ -27,12 +29,93 @@ void write(const std::filesystem::path& p, std::string_view text) {
 // 適用済みファイルの書き換え検知用 (改ざん対策ではない)。
 std::string checksum(std::string_view s) {
   std::uint64_t h = 1469598103934665603ull;
-  for(unsigned char c : s)
-    if(c != '\r') h = (h ^ c) * 1099511628211ull;
+  for(unsigned char c : s) h = (h ^ c) * 1099511628211ull;
   return std::format("{:016x}", h);
 }
 const char* dialect_name(Dialect d) {
   return d == Dialect::sqlite ? "sqlite" : d == Dialect::postgres ? "postgres" : "mysql";
+}
+std::string header(Dialect d) {
+  return std::string("-- dialect: ") + dialect_name(d);
+}
+// コメント行にする。名前に改行が含まれても SQL の区切りにならないようにする。
+std::string comment(std::string_view mark, std::string text) {
+  std::ranges::replace(text, '\n', ' ');
+  return std::string(mark) + text;
+}
+
+std::string read_script(const std::filesystem::path& p, Dialect d) {
+  std::string sql = read(p);
+  std::erase(sql, '\r'); // 改行が CRLF に変換された checkout でも同じに扱う (checksum も CR を含まない)。
+  if(!sql.starts_with(header(d) + "\n")) throw Error(p.parent_path().filename().string() + " was generated for another database");
+  return sql;
+}
+// 区切りより後ろの文を順に実行する。
+void run_script(Db& db, std::string_view sql) {
+  while(true) {
+    const auto pos = sql.find(breakpoint);
+    if(pos == sql.npos) break;
+    sql.remove_prefix(pos + breakpoint.size());
+    db.run(sql.substr(0, sql.find(breakpoint)));
+  }
+}
+
+using History = std::map<std::string, std::pair<std::string, bool>>; // name -> (checksum, applied)
+
+History history(Db& db) {
+  History out;
+  for(auto& r : db.run("SELECT name, checksum, applied FROM _orm_migrations").rows) out[std::get<std::string>(r[0])] = {std::get<std::string>(r[1]), std::get<std::int64_t>(r[2]) != 0};
+  return out;
+}
+// 手元のファイルと履歴が食い違う場合は、何も実行しない。
+History checked_history(Db& db, const std::vector<std::filesystem::path>& local) {
+  std::set<std::string> names;
+  for(auto& p : local) names.insert(p.filename().string());
+  History h = history(db);
+  for(auto& [name, rec] : h) {
+    if(!names.contains(name)) throw Error("applied migration is missing locally: " + name);
+    if(!rec.second) throw Error("migration failed halfway, fix the database by hand: " + name);
+  }
+  return h;
+}
+
+// apply と rollback の間だけ、他の実行を止めて session の設定を変える。
+class Session {
+public:
+  explicit Session(Db& db) : db_(db), d_(db.dialect()) {
+    // transaction 内では SQLite の PRAGMA foreign_keys = OFF が無視され、テーブル作り直しで子行が消える。
+    if(db.in_transaction()) throw Error("migrations cannot run inside a transaction");
+    if(d_ == Dialect::postgres) db.run("SELECT pg_advisory_lock(727274)");
+    if(d_ == Dialect::mysql && db.run("SELECT GET_LOCK(CONCAT('orm_migrate:', DATABASE()), 30)").rows.at(0).at(0) != Value(std::int64_t{1})) throw Error("could not get migration lock");
+    try {
+      // lock の後で作る (PostgreSQL は CREATE TABLE IF NOT EXISTS を同時に実行すると失敗しうる)。
+      detail::ensure_history(db);
+      // SQLite のテーブル作り直しは FK を切らないと ON DELETE CASCADE で子が消える。
+      if(d_ == Dialect::sqlite) db.run("PRAGMA foreign_keys = OFF");
+    } catch(...) {
+      release();
+      throw;
+    }
+  }
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+  ~Session() { release(); }
+
+private:
+  void release() noexcept {
+    try {
+      if(d_ == Dialect::sqlite) db_.run("PRAGMA foreign_keys = ON");
+      if(d_ == Dialect::postgres) db_.run("SELECT pg_advisory_unlock(727274)");
+      if(d_ == Dialect::mysql) db_.run("SELECT RELEASE_LOCK(CONCAT('orm_migrate:', DATABASE()))");
+    } catch(const Error&) { // 接続が切れればロックも解放される
+    }
+  }
+  Db& db_;
+  Dialect d_;
+};
+
+void check_foreign_keys(Db& db, const std::string& name) {
+  if(db.dialect() == Dialect::sqlite && !db.run("PRAGMA foreign_key_check").rows.empty()) throw Error("foreign key violation after " + name);
 }
 
 } // namespace
@@ -61,117 +144,119 @@ std::optional<std::filesystem::path> generate(const std::filesystem::path& dir, 
   const auto existing = detail::list(dir);
   Schema old;
   if(!existing.empty()) old = parse(read(existing.back() / "schema.snapshot"));
-  const Plan plan = diff(std::move(old), now, d);
+  const Plan plan = diff(old, now, d);
   if(plan.statements.empty()) return std::nullopt;
   if(!allow_destructive && !plan.destructive.empty()) {
     std::string msg = "destructive changes (use --allow-destructive, or renamed_from for renames):";
     for(auto& s : plan.destructive) msg += "\n  " + s;
     throw Error(msg);
   }
+
+  std::string down = header(d);
+  try {
+    const Plan reverse = down_diff(old, now, d);
+    for(auto& s : reverse.destructive) down += comment(destructive_mark, s);
+    for(auto& s : reverse.statements) down += std::string(breakpoint) + s;
+  } catch(const Error& e) { // 戻せない変更でも up は作る。rollback はこの理由を出して止まる。
+    down = header(d) + comment(irreversible_mark, e.what());
+  }
+
   int number = 1;
   if(!existing.empty()) number = std::stoi(existing.back().filename().string()) + 1;
   const auto out = dir / std::format("{:04}_{}", number, name);
   std::filesystem::create_directories(out);
-  std::string sql = std::format("-- dialect: {}", dialect_name(d));
+  std::string sql = header(d);
   for(auto& s : plan.statements) sql += std::string(breakpoint) + s;
   write(out / "up.sql", sql + "\n");
+  write(out / "down.sql", down + "\n");
   write(out / "schema.snapshot", serialize(now));
   return out;
 }
 
 std::vector<std::string> apply(Db& db, const std::filesystem::path& dir) {
-  // transaction 内では SQLite の PRAGMA foreign_keys = OFF が無視され、テーブル作り直しで子行が消える。
-  if(db.in_transaction()) throw Error("apply() cannot be called inside a transaction");
+  const Session session(db);
   const Dialect d = db.dialect();
-  detail::ensure_history(db);
-
-  struct Lock {
-    Db& db;
-    Dialect d;
-    Lock(Db& db, Dialect d) : db(db), d(d) {
-      if(d == Dialect::postgres) db.run("SELECT pg_advisory_lock(727274)");
-      if(d == Dialect::mysql && db.run("SELECT GET_LOCK(CONCAT('orm_migrate:', DATABASE()), 30)").rows.at(0).at(0) != Value(std::int64_t{1})) throw Error("could not get migration lock");
-    }
-    ~Lock() {
-      try {
-        if(d == Dialect::postgres) db.run("SELECT pg_advisory_unlock(727274)");
-        if(d == Dialect::mysql) db.run("SELECT RELEASE_LOCK(CONCAT('orm_migrate:', DATABASE()))");
-      } catch(const Error&) { // 接続が切れればロックも解放される
-      }
-    }
-  } lock(db, d);
-
-  auto history = [&] {
-    std::map<std::string, std::pair<std::string, bool>> out;
-    for(auto& r : db.run("SELECT name, checksum, applied FROM _orm_migrations").rows) out[std::get<std::string>(r[0])] = {std::get<std::string>(r[1]), std::get<std::int64_t>(r[2]) != 0};
-    return out;
-  };
-
   const auto local = detail::list(dir);
-  std::set<std::string> names;
-  for(auto& p : local) names.insert(p.filename().string());
-  for(auto& [name, rec] : history()) {
-    if(!names.contains(name)) throw Error("applied migration is missing locally: " + name);
-    if(!rec.second) throw Error("migration failed halfway, fix the database by hand: " + name);
-  }
+  const History applied = checked_history(db, local);
+  // 適用済みより前の名前の migration は、snapshot の差分が前提と合わないので適用しない。
+  if(!applied.empty())
+    for(auto& path : local)
+      if(const std::string name = path.filename().string(); !applied.contains(name) && name < applied.rbegin()->first)
+        throw Error("pending migration is older than an applied one, regenerate it: " + name);
 
   std::vector<std::string> done;
   for(auto& path : local) {
     const std::string name = path.filename().string();
-    std::string sql = read(path / "up.sql");
-    std::erase(sql, '\r'); // 改行が CRLF に変換された checkout でも同じに扱う (checksum も CR を無視する)。
+    const std::string sql = read_script(path / "up.sql", d);
     const std::string sum = checksum(sql);
-    const std::string header = std::string("-- dialect: ") + dialect_name(d);
-    if(!sql.starts_with(header + "\n")) throw Error(name + " was generated for another database");
-
-    auto run_all = [&] {
-      std::string_view rest = sql;
-      while(true) {
-        const auto pos = rest.find(breakpoint);
-        if(pos == rest.npos) break;
-        rest.remove_prefix(pos + breakpoint.size());
-        db.run(rest.substr(0, rest.find(breakpoint)));
-      }
-    };
     auto check = [&] { // 適用済みなら true
-      auto h = history();
-      auto it = h.find(name);
+      const auto h = history(db);
+      const auto it = h.find(name);
       if(it == h.end()) return false;
       if(it->second.first != sum) throw Error("applied migration was modified: " + name);
       return true;
     };
-    auto record = [&](int applied) {
-      const std::vector<Value> p{name, sum, std::int64_t{applied}};
+    auto record = [&](int state) {
+      const std::vector<Value> p{name, sum, std::int64_t{state}};
       db.run("INSERT INTO _orm_migrations (name, checksum, applied) VALUES (?, ?, ?)", p);
     };
 
     if(d == Dialect::mysql) {
       if(check()) continue;
       record(0);
-      run_all();
+      run_script(db, sql);
       const std::vector<Value> p{name};
       db.run("UPDATE _orm_migrations SET applied = 1 WHERE name = ?", p);
       done.push_back(name);
       continue;
     }
-    // SQLite のテーブル作り直しは FK を切らないと ON DELETE CASCADE で子が消える。
-    if(d == Dialect::sqlite) db.run("PRAGMA foreign_keys = OFF");
-    try {
-      bool ran = false;
-      db.transaction([&] {
-        if(check()) return;
-        run_all();
-        if(d == Dialect::sqlite && !db.run("PRAGMA foreign_key_check").rows.empty()) throw Error("foreign key violation after " + name);
-        record(1);
-        ran = true;
-      });
-      if(ran) done.push_back(name);
-    } catch(...) {
-      if(d == Dialect::sqlite) db.run("PRAGMA foreign_keys = ON");
-      throw;
-    }
-    if(d == Dialect::sqlite) db.run("PRAGMA foreign_keys = ON");
+    bool ran = false;
+    db.transaction([&] {
+      if(check()) return;
+      run_script(db, sql);
+      check_foreign_keys(db, name);
+      record(1);
+      ran = true;
+    });
+    if(ran) done.push_back(name);
   }
+  return done;
+}
+
+std::optional<std::string> rollback(Db& db, const std::filesystem::path& dir, bool allow_data_loss) {
+  const Session session(db);
+  const Dialect d = db.dialect();
+  const auto local = detail::list(dir);
+  std::optional<std::string> done;
+  const auto revert = [&] {
+    const History applied = checked_history(db, local);
+    if(applied.empty()) return;
+    const auto& [name, rec] = *applied.rbegin();
+    if(checksum(read_script(dir / name / "up.sql", d)) != rec.first) throw Error("applied migration was modified: " + name);
+    if(!std::filesystem::exists(dir / name / "down.sql")) throw Error("down.sql not found: " + name);
+    const std::string sql = read_script(dir / name / "down.sql", d);
+    const std::string_view head = std::string_view(sql).substr(0, sql.find(breakpoint));
+    if(const auto p = head.find(irreversible_mark); p != head.npos) throw Error("cannot roll back " + name + ": " + std::string(head.substr(p + irreversible_mark.size())));
+    if(!allow_data_loss && head.contains(destructive_mark)) {
+      std::string msg = "rolling back " + name + " can lose data (use --allow-data-loss):";
+      for(auto p = head.find(destructive_mark); p != head.npos; p = head.find(destructive_mark, p + 1)) {
+        const auto rest = head.substr(p + destructive_mark.size());
+        msg += "\n  " + std::string(rest.substr(0, rest.find('\n')));
+      }
+      throw Error(msg);
+    }
+    const std::vector<Value> p{name};
+    // MySQL の DDL は rollback できないので、途中で失敗したら applied = 0 のまま残す。
+    if(d == Dialect::mysql) db.run("UPDATE _orm_migrations SET applied = 0 WHERE name = ?", p);
+    run_script(db, sql);
+    check_foreign_keys(db, name);
+    db.run("DELETE FROM _orm_migrations WHERE name = ?", p);
+    done = name;
+  };
+  if(d == Dialect::mysql)
+    revert();
+  else
+    db.transaction(revert);
   return done;
 }
 
