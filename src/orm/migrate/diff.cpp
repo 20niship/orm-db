@@ -24,6 +24,8 @@ struct Gen {
       case Type::timestamp: return sq ? "TEXT" : pg ? "TIMESTAMP" : "DATETIME(6)";
       case Type::date: return sq ? "TEXT" : "DATE";
       case Type::time: return sq ? "TEXT" : pg ? "TIME" : "TIME(6)";
+      case Type::enumeration: // MySQL の比較は大文字小文字を区別しないので、他の DB に合わせて binary にする。
+        return d == Dialect::mysql ? "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : "TEXT";
       case Type::text: break;
     }
     if(c.max_len) return std::format("VARCHAR({})", c.max_len);
@@ -57,6 +59,21 @@ struct Gen {
     return std::format("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}", q(fk_name(table, c)), q(c.name), q(c.ref_table), q(c.ref_column), action(c.on_delete));
   }
 
+  static std::string check_name(const std::string& table, const Column& c) { return "ck_" + table + "_" + c.name; }
+
+  // 列の CHECK の条件式。不要なら空。
+  std::string check_expr(const Column& c) const {
+    if(c.type != Type::enumeration) return {};
+    std::string s = q(c.name) + " IN (";
+    for(std::size_t i = 0; i < c.values.size(); ++i) {
+      s += i ? ", '" : "'";
+      for(char ch : c.values[i]) s += ch == '\'' ? "''" : std::string(1, ch);
+      s += '\'';
+    }
+    return s + ")";
+  }
+  std::string check(const std::string& table, const Column& c) const { return std::format("CONSTRAINT {} CHECK ({})", q(check_name(table, c)), check_expr(c)); }
+
   std::string create_table(const Table& t, const std::string& as) const {
     std::vector<std::string> defs, pk;
     bool has_auto = false;
@@ -71,6 +88,8 @@ struct Gen {
     }
     for(auto& c : t.columns)
       if(!c.ref_table.empty()) defs.push_back(fk(t.name, c));
+    for(auto& c : t.columns)
+      if(!check_expr(c).empty()) defs.push_back(check(t.name, c));
     std::string s = "CREATE TABLE " + q(as) + " (\n";
     for(std::size_t i = 0; i < defs.size(); ++i) s += (i ? ",\n  " : "  ") + defs[i];
     return s + "\n)";
@@ -102,6 +121,15 @@ std::map<std::string, Fk> foreign_keys(const Schema& s) {
   for(auto& t : s)
     for(auto& c : t.columns)
       if(!c.ref_table.empty()) out[Gen::fk_name(t.name, c)] = {t.name, c.name, c.ref_table, c.ref_column, c.on_delete};
+  return out;
+}
+
+// 制約名 -> (テーブル名, 条件式)
+std::map<std::string, std::pair<std::string, std::string>> checks(const Gen& g, const Schema& s) {
+  std::map<std::string, std::pair<std::string, std::string>> out;
+  for(auto& t : s)
+    for(auto& c : t.columns)
+      if(auto e = g.check_expr(c); !e.empty()) out[Gen::check_name(t.name, c)] = {t.name, e};
   return out;
 }
 
@@ -139,6 +167,18 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
   // 名前は rename 前に確定させる (DB 上の index/制約名は rename しても変わらない)。
   auto old_ix = indexes(old);
   auto old_fk = foreign_keys(old);
+  const auto old_ck = checks(g, old);
+  const auto new_ck = checks(g, now);
+  // MySQL は CHECK のある列を rename できないので、変わる CHECK は rename より先に外す。
+  // SQLite は ALTER できないので、テーブルを作り直す (下の列の比較で判定する)。
+  if(!sqlite)
+    for(auto& [name, ck] : old_ck) {
+      const auto it = new_ck.find(name);
+      if(it != new_ck.end() && it->second == ck) continue;
+      // 削除するテーブルは制約ごと消える。
+      const bool kept = std::ranges::any_of(now, [&](const Table& t) { return t.name == ck.first || t.renamed_from == ck.first; });
+      if(kept) out.push_back("ALTER TABLE " + g.q(ck.first) + " DROP CONSTRAINT " + g.q(name));
+    }
 
   for(auto& t : now) {
     if(t.renamed_from.empty() || find(old, t.name)) continue;
@@ -198,13 +238,21 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
       if(!oc) {
         if(c.pk) throw Error("changing a primary key is not supported: " + t.name);
         if(!c.nullable && c.def.empty()) throw Error("new NOT NULL column needs default_sql or std::optional: " + t.name + "." + c.name);
-        if(sqlite && !c.ref_table.empty()) rebuild.insert(t.name);
+        if(sqlite && (!c.ref_table.empty() || !g.check_expr(c).empty())) rebuild.insert(t.name);
         add_cols.push_back(alter + "ADD COLUMN " + g.column(c, false));
         continue;
       }
       if(oc->pk != c.pk || oc->auto_inc != c.auto_inc) throw Error("changing a primary key is not supported: " + t.name);
       const bool type_changed = g.type(*oc) != g.type(c);
       const bool null_changed = oc->nullable != c.nullable, def_changed = oc->def != c.def;
+      // oc の名前は rename 済みなので、条件式は中身だけが比べられる。
+      const bool check_changed = g.check_expr(*oc) != g.check_expr(c);
+      if(check_changed) {
+        // 値が増えるだけなら既存の行は必ず通る。
+        const bool widened = oc->type == Type::enumeration && std::ranges::all_of(oc->values, [&](auto& v) { return std::ranges::contains(c.values, v); });
+        if(!g.check_expr(c).empty() && !widened) plan.destructive.push_back("add or narrow CHECK on " + t.name + "." + c.name);
+        if(sqlite) rebuild.insert(t.name);
+      }
       if(!type_changed && !null_changed && !def_changed) continue;
       if(type_changed) plan.destructive.push_back("change type of " + t.name + "." + c.name);
       if(null_changed && !c.nullable) plan.destructive.push_back("set NOT NULL on " + t.name + "." + c.name);
@@ -224,7 +272,7 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
       if(t.find(oc.name)) continue;
       if(oc.pk) throw Error("changing a primary key is not supported: " + t.name);
       plan.destructive.push_back("drop column " + t.name + "." + oc.name);
-      if(sqlite && !oc.ref_table.empty()) rebuild.insert(t.name);
+      if(sqlite && (!oc.ref_table.empty() || !g.check_expr(oc).empty())) rebuild.insert(t.name);
       drop_cols.push_back(alter + "DROP COLUMN " + g.q(oc.name));
     }
   }
@@ -268,6 +316,13 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
   keep(alters);
   keep(add_fks);
   keep(drop_cols);
+  // 列の追加と型変更の後で CHECK を付ける。新規テーブルは CREATE TABLE に含めている。
+  if(!sqlite)
+    for(auto& [name, ck] : new_ck) {
+      const auto it = old_ck.find(name);
+      if((it != old_ck.end() && it->second == ck) || !find(old, ck.first)) continue;
+      out.push_back("ALTER TABLE " + g.q(ck.first) + " ADD CONSTRAINT " + g.q(name) + " CHECK (" + ck.second + ")");
+    }
 
   for(auto& name : rebuild) {
     const Table& t = *find(now, name);

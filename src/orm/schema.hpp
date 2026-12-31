@@ -82,6 +82,8 @@ struct Column {
   int max_len = 0;
   std::string def, ref_table, ref_column, renamed_from;
   OnDelete on_delete = OnDelete::no_action;
+  int precision = 0, scale = 0;      // Decimal
+  std::vector<std::string> values{}; // enum の列挙子の名前
 };
 struct Table {
   std::string name;
@@ -137,7 +139,10 @@ template <class T> Table table_of() {
     static constexpr auto c = detail::describe(m);
     using F = [:std::meta::type_of(m):];
     static_assert(!c.auto_inc || (c.pk && std::signed_integral<F>), "auto_increment needs an integer primary_key");
-    t.columns.push_back({c.name, type_of_field<F>(), unwrap_optional<F>::nullable, c.pk, c.auto_inc, c.unique, c.index, c.max_len, c.def, c.ref_table, c.ref_column, c.renamed_from, c.on_delete});
+    Column col{c.name, type_of_field<F>(), unwrap_optional<F>::nullable, c.pk, c.auto_inc, c.unique, c.index, c.max_len, c.def, c.ref_table, c.ref_column, c.renamed_from, c.on_delete};
+    using C = Codec<typename unwrap_optional<F>::type>;
+    if constexpr(requires { C::values(); }) col.values = C::values();
+    t.columns.push_back(std::move(col));
   }
   return t;
 }

@@ -27,7 +27,93 @@ struct Times {
   std::optional<year_month_day> maybe_day;
 };
 
+enum class Role { member, admin };
+struct Account {
+  [[= orm::primary_key]] std::int64_t id;
+  Role role;
+  std::optional<Role> sub;
+};
+
+// 列挙子の追加 (e2) と、列の追加、列の rename (e3)
+namespace e1 {
+enum class Kind { a, b };
+struct Item {
+  [[= orm::primary_key]] std::int64_t id;
+  Kind kind;
+};
+} // namespace e1
+namespace e2 {
+enum class Kind { a, b, c };
+struct Item {
+  [[= orm::primary_key]] std::int64_t id;
+  Kind kind;
+  std::optional<Kind> other;
+};
+} // namespace e2
+namespace e3 {
+struct Item {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::renamed_from("kind")]] e2::Kind type;
+};
+} // namespace e3
+namespace e4 {
+struct Item {
+  [[= orm::primary_key]] std::int64_t id;
+  e1::Kind type;
+};
+} // namespace e4
+
 } // namespace
+
+TEST_CASE("enum class は名前で保存し、未知の値は例外") {
+  CHECK_THROWS_AS(orm::to_value(static_cast<Role>(99)), orm::Error);
+  CHECK_THROWS_AS(orm::from_value<Role>(orm::Value(std::string("root"))), orm::Error);
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      create<Account>(db, backend.name);
+      db.insert(Account{1, Role::admin, {}});
+      db.insert(Account{2, Role::member, Role::admin});
+      CHECK(db.from<Account>().where(col<^^Account::role> == Role::admin).all().at(0).id == 1);
+      CHECK(db.from<Account>().where(col<^^Account::sub>.in({Role::admin})).all().at(0).sub == Role::admin);
+      const auto table = orm::quote_ident(db.dialect(), "Account");
+      // CHECK が効くので、生SQL でも未知の値は入らない。大文字小文字も区別する。
+      for(const char* bad : {"root", "Admin"}) CHECK_THROWS_AS(db.query(orm::unsafe_sql("INSERT INTO " + table + " VALUES (3, ?, NULL)"), bad), orm::Error);
+      test::drop_tables(db, {"Account", "_orm_migrations"});
+    }
+  }
+}
+
+TEST_CASE("enum の列挙子の追加、削除、列の rename が migration できる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      test::drop_tables(db, {"Item", "_orm_migrations"});
+      const auto dir = test::temp(std::string("enum_") + backend.name);
+      const auto step = [&](const char* name, const orm::Schema& s, bool force = false) {
+        CHECK(orm::migrate::generate(dir, name, s, db.dialect(), force).has_value());
+        CHECK(orm::migrate::apply(db, dir).size() == 1);
+        CHECK_FALSE(orm::migrate::generate(dir, "again", s, db.dialect()).has_value());
+      };
+      step("a", orm::schema_of<e1::Item>());
+      db.insert(e1::Item{1, e1::Kind::b});
+      step("b", orm::schema_of<e2::Item>()); // 追加は destructive ではない
+      db.insert(e2::Item{2, e2::Kind::c, e2::Kind::a});
+      step("c", orm::schema_of<e3::Item>(), true); // other を削除
+      CHECK(db.from<e3::Item>().where(col<^^e3::Item::type> == e2::Kind::c).count() == 1);
+      const auto insert = "INSERT INTO " + orm::quote_ident(db.dialect(), "Item") + " VALUES (3, 'z')";
+      CHECK_THROWS_AS(db.query(orm::unsafe_sql(insert)), orm::Error);
+      // 列挙子の削除は destructive。使っている行があれば適用に失敗する。
+      const auto narrow = orm::schema_of<e4::Item>();
+      CHECK_THROWS_AS(orm::migrate::generate(dir, "d", narrow, db.dialect()), orm::Error);
+      CHECK(orm::migrate::generate(dir, "d", narrow, db.dialect(), true).has_value());
+      CHECK_THROWS_AS(orm::migrate::apply(db, dir), orm::Error);
+      CHECK(db.from<e3::Item>().count() == 2);
+      std::filesystem::remove_all(dir);
+      test::drop_tables(db, {"Item", "_orm_migrations"});
+    }
+  }
+}
 
 TEST_CASE("chrono の 4 型: うるう日、マイクロ秒、1970 年以前が往復する") {
   const Times leap{1, sys_days{2024y / February / 29} + 23h + 59min + 59s + 999999us, local_days{2024y / February / 29} + 12h + 1us, 2024y / February / 29, 23h + 59min + 59s + 999999us, {}, {}};

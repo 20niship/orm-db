@@ -3,6 +3,7 @@
 #include <chrono>
 #include <concepts>
 #include <limits>
+#include <meta>
 #include <optional>
 #include <type_traits>
 
@@ -11,7 +12,7 @@
 namespace orm {
 
 // 列の型。snapshot に数値で保存するので、追加は末尾にする。
-enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time };
+enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time, enumeration };
 
 // 特殊化には type (列の型)、encode、decode を定義する。NULL (std::optional) は Codec の外で扱う。
 template <class T> struct Codec {
@@ -110,6 +111,36 @@ template <> struct Codec<std::chrono::microseconds> {
   static constexpr Type type = Type::time;
   static Value encode(std::chrono::microseconds v) { return detail::format_time(v); }
   static std::chrono::microseconds decode(const Value& v) { return detail::parse_time(detail::text_of(v)); }
+};
+
+// enum class は列挙子の名前で保存する。
+template <class T>
+  requires std::is_scoped_enum_v<T>
+struct Codec<T> {
+  static constexpr Type type = Type::enumeration;
+  static std::vector<std::string> values() {
+    std::vector<std::string> out;
+    template for(constexpr auto e : std::define_static_array(std::meta::enumerators_of(^^T))) {
+      static constexpr const char* name = std::define_static_string(std::meta::identifier_of(e));
+      out.emplace_back(name);
+    }
+    return out;
+  }
+  static Value encode(T v) {
+    template for(constexpr auto e : std::define_static_array(std::meta::enumerators_of(^^T))) {
+      static constexpr const char* name = std::define_static_string(std::meta::identifier_of(e));
+      if(v == [:e:]) return std::string(name);
+    }
+    throw Error("unknown enum value");
+  }
+  static T decode(const Value& v) {
+    const std::string& s = detail::text_of(v);
+    template for(constexpr auto e : std::define_static_array(std::meta::enumerators_of(^^T))) {
+      static constexpr const char* name = std::define_static_string(std::meta::identifier_of(e));
+      if(s == name) return [:e:];
+    }
+    throw Error("unknown enum value: " + s);
+  }
 };
 
 template <class T> struct unwrap_optional {
