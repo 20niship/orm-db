@@ -428,7 +428,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 115 ケース)。phase 5 と 6 は CI (本物の MySQL 8.4、Linux) では未確認である。phase 4 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 116 ケース)。phase 6 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -449,7 +449,7 @@ cmake --build build && ctest --test-dir build
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
-| async の例外伝播、破棄時の未完了 job、pool の枯渇、worker からの破棄 | 3 DB と ASan + UBSan で成功 (macOS)。ThreadSanitizer は未確認 |
+| async の例外伝播、破棄時の未完了 job、pool の枯渇、worker からの破棄 | 3 DB と ASan + UBSan で成功 (macOS)。CI の ThreadSanitizer (Linux) でも成功 |
 | テスト戦略の T-1〜T-25 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
 | `pull` (出力をコンパイルして実行)、`baseline`、`drift`、`seed` の失敗経路 | 3 DB で成功 (macOS。MySQL は MariaDB) |
 | `rollback`、主キーの変更、循環 FK、MySQL の insert の読み直し | 3 DB で成功 (macOS。MySQL は MariaDB) |
@@ -458,7 +458,7 @@ cmake --build build && ctest --test-dir build
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
 | 本物の MySQL 8.4 サーバー (CI) | 成功 |
-| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan) | 成功 |
+| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan、ThreadSanitizer) | 成功 |
 | macOS の CI | 成功 |
 | Windows | 未検証 |
 | 高負荷・長時間運用 | 未検証 |
@@ -545,7 +545,7 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 済 |
 | T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 済 |
 | T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 済 |
-| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 一部 (TSan は CI で未確認) |
+| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 済 |
 | T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse、`Uuid` / `Decimal` / 日時の parse に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 未 |
 | T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 未 |
 
@@ -553,7 +553,7 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装して CI で確認した。phase 5 と 6 は実装し、macOS の 3 DB で確認した。phase 6 の ThreadSanitizer は CI の Linux job で未確認である。phase 7 は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜6 は実装して CI で確認した。phase 7 は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
