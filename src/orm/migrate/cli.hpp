@@ -1,5 +1,5 @@
 // アプリに数行で組み込む CLI: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status
-// | pull <dir>
+// | pull <dir> | baseline [--allow-drift] | drift
 #pragma once
 #include <filesystem>
 #include <functional>

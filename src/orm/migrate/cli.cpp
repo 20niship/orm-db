@@ -41,8 +41,18 @@ int run_cli(int argc, char** argv, const Schema& schema, Dialect d, const std::f
     if(!file.flush()) throw Error("cannot write " + out.string());
     for(auto& w : report.warnings) std::cerr << "warning: " << w << '\n';
     std::cout << "created " << out.string() << '\n';
+  } else if(cmd == "baseline" && (argc == 2 || (argc == 3 && std::string_view(argv[2]) == "--allow-drift"))) {
+    Db db(connect());
+    std::cout << "marked as applied: " << baseline(db, dir, argc == 3) << '\n';
+  } else if(cmd == "drift" && argc == 2) {
+    Db db(connect());
+    const auto result = drift(db, dir);
+    for(auto& w : result.warnings) std::cerr << "warning: " << w << '\n';
+    for(auto& s : result.differences) std::cout << s << '\n';
+    if(!result.differences.empty()) return 1;
+    std::cout << "no drift\n";
   } else {
-    std::cerr << "usage: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status | pull <dir>\n";
+    std::cerr << "usage: generate <name> [--allow-destructive] | apply | rollback [--allow-data-loss] | status | pull <dir> | baseline [--allow-drift] | drift\n";
     return 2;
   }
   return 0;
