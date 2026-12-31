@@ -4,7 +4,7 @@ C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (202
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ、relation の読み込み、transaction、接続プール、生SQL、migration の生成と適用まで。残りは phase 1〜6 で実装する。
+GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ、relation の読み込み、transaction、接続プール、生SQL、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique まで。残りは phase 2〜6 で実装する。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -41,8 +41,8 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | 主キー変更・循環 FK | — | — | — | P4 | struct を変えて `generate` | SQLite は作り直し、他は制約の付け替え |
 | 既存 DB の introspection | ○ | ○ | ○ | P5 | `app pull`、`app baseline`、`app drift` | 各 DB の catalog を `Schema` に変換 |
 | seed | ○ | △ | × | P5 | `app seed` | 利用者の関数を transaction 内で呼ぶ |
-| 日時・Decimal・UUID・JSON・enum 型 | ○ | ○ | ○ | P1 | struct のメンバの型にする | `Codec<T>` が `Value` と相互変換 |
-| 複合 index / unique | ○ | ○ | ○ | P1 | `struct [[=orm::composite_unique("a,b")]] T` | `Table` に index 定義の一覧を持つ |
+| 日時・Decimal・UUID・JSON・enum 型 | ○ | ○ | ○ | 済 | struct のメンバの型にする | `Codec<T>` が `Value` と相互変換 |
+| 複合 index / unique | ○ | ○ | ○ | 済 | `struct [[=orm::composite_unique("a,b")]] T` | `Table` に index 定義の一覧を持つ |
 | クエリログ・エラー分類 | ○ | ○ | ○ | P2 (SQL 文の hook は済) | `db.on_query = ...`、`catch (const orm::UniqueViolation&)` | `Db::run` で計測し、各 DB のエラーコードを変換 |
 | GUI (Studio) | ○ | △ | × | 対象外 | — | — |
 
@@ -105,21 +105,31 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 層は上から順に、スキーマ (reflection)、クエリ (`Frag`)、`Db`、`Driver` の 4 つである。上の層は下の層だけを使う。DB ごとの違いは `Driver` と DDL 生成に閉じ込める。
 
-### 型の対応 (P1)
+### 型の対応 (済)
 
 | C++ の型 | SQLite | PostgreSQL | MySQL / MariaDB | 使い方 | 内部実装 |
 | --- | --- | --- | --- | --- | --- |
-| `bool`, 整数, `double`, `std::string`, `Blob` (済) | INTEGER / REAL / TEXT / BLOB | BOOLEAN, BIGINT, TEXT, BYTEA など | BOOLEAN, BIGINT, LONGTEXT, LONGBLOB など | そのままメンバにする | 現行の変換を `Codec` に移す |
-| `std::chrono::sys_time<microseconds>` | TEXT | TIMESTAMPTZ | DATETIME(6) | UTC の時刻 | 接続時に session を UTC にする |
+| `bool`, 整数, `double`, `std::string`, `Blob` (済) | INTEGER / REAL / TEXT / BLOB | BOOLEAN, BIGINT, TEXT, BYTEA など | BOOLEAN, BIGINT, LONGTEXT, LONGBLOB など | そのままメンバにする | `Codec<T>` が変換する |
+| `std::chrono::sys_time<microseconds>` | TEXT | TIMESTAMPTZ | DATETIME(6) | UTC の時刻。年は 1〜9999 | 接続時に session を UTC にする |
 | `std::chrono::local_time<microseconds>` | TEXT | TIMESTAMP | DATETIME(6) | タイムゾーンなし | 変換せずに保存する |
 | `std::chrono::year_month_day` | TEXT | DATE | DATE | 日付 | 不正な日付は例外 |
-| `std::chrono::microseconds` | TEXT | TIME | TIME(6) | 時刻 | 0 以上 24 時間未満 |
-| `enum class` | TEXT + CHECK | TEXT + CHECK | VARCHAR + CHECK | 列挙子の名前を保存 | reflection で名前と相互変換 |
+| `std::chrono::microseconds` | TEXT | TIME | TIME(6) | 時刻 | 0 以上 24 時間未満。範囲外は例外 |
+| `enum class` | TEXT + CHECK | TEXT + CHECK | VARCHAR + CHECK | 列挙子の名前を保存。未知の値は例外 | reflection で名前と相互変換 |
 | `orm::Decimal<P,S>` (P は 18 以下) | INTEGER (10^S 倍) | NUMERIC(P,S) | DECIMAL(P,S) | `Decimal<12,2>::parse("10.50")` | int64 の固定小数点。double を経由しない |
-| `orm::Uuid` | TEXT | UUID | CHAR(36) | `Uuid::v7()`、`Uuid::parse(s)` | 16 byte を保持し文字列で受け渡す |
-| `orm::Json` | TEXT | JSONB | JSON | `Json{R"({"a":1})"}` | 文字列を保持し、検証は DB に任せる |
+| `orm::Uuid` | TEXT | UUID | CHAR(36) | `Uuid::v7()`、`Uuid::parse(s)` | 16 byte を保持し小文字の文字列で受け渡す |
+| `orm::Json` | TEXT | JSONB | JSON | `Json{R"({"a":1})"}` | 文字列を保持し、検証は DB に任せる。SQLite は CHECK (`json_valid`) を付ける |
 
-SQLite の `Decimal` は生SQL では 10^S 倍の整数に見える。`Uuid` を推測されたくない ID に使う場合は、乱数源の確認が必要である。独自の型は `orm::Codec<T>` を特殊化して追加する。
+`std::chrono` の型は `std::chrono::microseconds` の精度で指定する。`NULL` を許す列は `std::optional` にする。独自の型は `orm::Codec<T>` を特殊化し、`type` (`orm::Type`)、`encode`、`decode` を定義して追加する。
+
+注意する点は次のとおり。
+
+- SQLite の `Decimal` は生SQL では 10^S 倍の整数に見える。`default_sql` も 10^S 倍の値を書く。型や S を変える migration は SQLite では生成できない (値の意味が変わるため、例外になる)。
+- SQLite の日時は `YYYY-MM-DD HH:MM:SS[.ffffff]` の TEXT で、端数が 0 なら小数部を省く。
+- `DATETIME(6)` の列に `CURRENT_TIMESTAMP` の DEFAULT を付けるには、MySQL では `default_sql("CURRENT_TIMESTAMP(6)")` が必要である (MariaDB はなくてもよい)。SQLite はこの書き方を受け付けない。
+- `Json` は PostgreSQL と MySQL が表記 (空白など) を整えるので、読み戻した文字列が一致するとは限らない。MySQL の `JSON` 列は `==` で文字列と比較できない場合がある。
+- `Uuid::v7()` の乱数は `std::random_device` を使う。推測されたくない ID に使う場合は、環境の乱数源を確認する。
+- `enum class` の列挙子の名前を変えると、古い名前の削除と新しい名前の追加になる。使っている行があると `apply` が失敗するので、先にデータを移す。
+- MySQL は index の長さに上限 (3072 byte) があるので、複合 index の文字列の列には `max_length` を付ける。
 
 ### クエリと relation (P2, P3)
 
@@ -162,7 +172,7 @@ SQLite の `Decimal` は生SQL では 10^S 倍の整数に見える。`Uuid` を
 
 ## 使い方
 
-struct を定義し、`generate` と `apply` でテーブルを作ってから、型付き API で操作する。「P1」などのコメントが付いた行は未実装の設計である。
+struct を定義し、`generate` と `apply` でテーブルを作ってから、型付き API で操作する。「P2」などのコメントが付いた行は未実装の設計である。
 
 ### スキーマ定義
 
@@ -172,21 +182,21 @@ struct を定義し、`generate` と `apply` でテーブルを作ってから�
 #include "drv/sqlite/driver.hpp"
 using namespace std::chrono;
 
-enum class Role { member, admin };                                // P1
+enum class Role { member, admin };
 
 struct User {
   [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
   [[=orm::unique, =orm::max_length(255)]] std::string email;
   std::string name;
   std::optional<std::string> bio;                                 // optional = NULL 可
-  Role role;                                                      // P1
-  sys_time<microseconds> created_at;                              // P1
-  orm::Decimal<12, 2> balance;                                    // P1
-  orm::Uuid public_id;                                            // P1
-  orm::Json settings;                                             // P1
+  Role role;
+  sys_time<microseconds> created_at;
+  orm::Decimal<12, 2> balance;
+  orm::Uuid public_id;
+  orm::Json settings;
 };
 
-struct [[=orm::composite_unique("author_id,title")]] Post {       // P1
+struct [[=orm::composite_unique("author_id,title")]] Post {
   [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
   [[=orm::references(^^User::id, orm::OnDelete::cascade), =orm::index]]
   std::int64_t author_id;
@@ -329,7 +339,11 @@ int main(int argc, char** argv) {
 | `drift` | P5 | 実 DB と snapshot の違いを表示する |
 | `seed` | P5 | 初期データを投入する |
 
-列の rename は `[[=orm::renamed_from("name")]]` を付けると RENAME COLUMN になる。C++ の名前にできない列は `[[=orm::column("user-id")]]` (P1) で対応する。
+列の rename は `[[=orm::renamed_from("name")]]` を付けると RENAME COLUMN になる。C++ の名前にできない列は `[[=orm::column("user-id")]]` で対応する。
+
+複合 index は struct に `orm::composite_index("a,b")` または `orm::composite_unique("a,b")` を付ける。何個でも付けられる。指定するのは DB の列名で、空白は入れない。存在しない列名はコンパイルエラーになる。
+
+enum の列挙子の削除や、既存の列に CHECK を付ける変更は、既存の行で失敗しうるので `--allow-destructive` が必要である。
 
 ### ビルド
 
@@ -349,7 +363,7 @@ cmake --build build && ctest --test-dir build
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 5 件、うち doctest 15 ケース)。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 6 件、うち doctest 26 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 の変更は CI で未確認である。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -358,7 +372,10 @@ cmake --build build && ctest --test-dir build
 | transaction 内の `apply()` | 例外になり子行が残る (SQLite) |
 | `find_package` のビルド | 成功 |
 | SQLite と MariaDB Connector/C の FetchContent | 成功 (テストは SQLite と MariaDB) |
-| 別テーブルの列、型違いの値、実行時文字列の生SQL | コンパイルエラーになる (CTest) |
+| 全型の往復と NULL、chrono のうるう日・マイクロ秒・1970 年以前 | 3 DB で成功 |
+| `Decimal` の 18 桁の比較と合計 | 3 DB で一致 |
+| migration: enum の列挙子の追加と削除、文字列から enum / UUID への型変更、列名指定、複合 index の追加・rename・削除 | 3 DB で成功 |
+| 別テーブルの列、型違いの値、実行時文字列の生SQL、複合 index の未知の列名 | コンパイルエラーになる (CTest) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
@@ -370,7 +387,7 @@ cmake --build build && ctest --test-dir build
 
 ### 本番投入の前に
 
-- 日時、Decimal、UUID、JSON の型がない。phase 1 で追加する。
+- phase 1 の型と migration は、本物の MySQL サーバーと Linux では未確認である。
 - `migrate::apply()` は transaction 内では例外になる。
 - 整数や浮動小数の列との比較は C++ の暗黙変換を受け付ける (`col<^^User::id> == 1.5` は切り捨てられる)。
 - 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
@@ -389,12 +406,12 @@ cmake --build build && ctest --test-dir build
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0 は実装済みで、CI の全 job の確認が残っている。phase 1 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0 と 1 は実装済みで、phase 1 は CI での確認が残っている。phase 2 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る |
-| 1 | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
+| 1 (済) | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
 | 2 | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
 | 3 | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルの join | 2 | 失敗時に親子がまとめて rollback される |
 | 4 | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
@@ -423,12 +440,12 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 1-1 | `Codec<T>` に変換を集約 | `codec.hpp` | 振る舞いを変えず既存テストが通る |
-| 1-2 | chrono の 4 型 | `codec.hpp`、3 driver の session 設定 | うるう日、マイクロ秒、1970 年以前が往復する |
-| 1-3 | `enum class` と CHECK | `schema.hpp`、DDL | 未知の値は例外。列挙子の追加が migration できる |
-| 1-4 | `Decimal<P,S>` | `types.hpp` | 桁あふれは例外。大小比較と合計が 3 DB で一致 |
-| 1-5 | `Uuid`、`Json` | `types.hpp` | 不正な文字列は例外。NULL を含めて往復する |
-| 1-6 | 列名指定と複合 index / unique | annotation、`IndexDef`、snapshot | 追加、削除、rename が migration できる |
+| 1-1 (済) | `Codec<T>` に変換を集約 | `codec.hpp` | 振る舞いを変えず既存テストが通る |
+| 1-2 (済) | chrono の 4 型 | `codec.hpp`、`codec.cpp`、PostgreSQL と MySQL の session 設定 | うるう日、マイクロ秒、1970 年以前が往復する |
+| 1-3 (済) | `enum class` と CHECK | `schema.hpp`、DDL | 未知の値は例外。列挙子の追加が migration できる |
+| 1-4 (済) | `Decimal<P,S>` | `types.hpp` | 桁あふれは例外。大小比較と合計が 3 DB で一致 |
+| 1-5 (済) | `Uuid`、`Json` | `types.hpp` | 不正な文字列は例外。NULL を含めて往復する |
+| 1-6 (済) | 列名指定と複合 index / unique | annotation、`IndexDef`、snapshot | 追加、削除、rename が migration できる |
 
 #### phase 2: クエリと運用
 
@@ -504,18 +521,18 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | --- | --- | --- | --- | --- | --- |
 | `orm` | `Error` | 例外の基底 | 済 | `catch (const orm::Error&)` | `std::runtime_error` を継承 |
 | `orm` | `UniqueViolation`, `ForeignKeyViolation`, `SerializationFailure`, `ConnectionError` | エラー分類 | P2 | 個別に `catch` | driver がエラーコードから選ぶ |
-| `orm` | `Value`, `Blob`, `Rows` | driver との受け渡し | 済 | `db.query(...)` の戻り値 | `std::variant` の 5 種類。型が増えても変えない |
-| `orm` | `Dialect`, `OnDelete`, `Type` | 列挙 | 済 (`Type` は P1 で追加) | `orm::OnDelete::cascade` | DDL 生成の分岐に使う |
+| `orm` | `Value`, `Blob`, `Scaled`, `Rows` | driver との受け渡し | 済 | `db.query(...)` の戻り値 | `std::variant` の 6 種類。`Scaled` は `Decimal` 用 |
+| `orm` | `Dialect`, `OnDelete`, `Type` | 列挙 | 済 | `orm::OnDelete::cascade` | DDL 生成の分岐に使う |
 | `orm` | `Sql`, `UnsafeSql` | 生SQL の入口 | 済 | 文字列リテラル、`unsafe_sql(s)` | `consteval` constructor |
 | `orm` | `Driver` | DB 境界の interface | 済 (P2 で拡張) | 独自 DB は継承する | `exec`、`dialect`、`ok` |
 | `orm` | `SqliteDriver`, `PostgresDriver`, `MysqlDriver` | 各 DB の実装 | 済 (P2 で拡張) | `orm::sqlite(path)` など | 各 C API の prepared statement |
 | `orm` | `MysqlConfig` | MySQL の接続設定 | 済 | 指示付き初期化子 | `ssl_ca` があれば証明書を検証 |
-| `orm` | `Attr` | annotation | 済 (P1 で追加) | `[[=orm::unique]]` | 1 つの型にまとめ、種類で区別 |
-| `orm` | `Column`, `Table`, `Schema` | 実行時のスキーマ表現 | 済 (P1 で追加) | `orm::schema_of<User>()` | reflection の結果を保持 |
-| `orm` | `IndexDef` | 複合 index / unique | P1 | `composite_unique("a,b")` | `Table` が一覧を持つ |
+| `orm` | `Attr` | annotation | 済 | `[[=orm::unique]]` | 1 つの型にまとめ、種類で区別 |
+| `orm` | `Column`, `Table`, `Schema` | 実行時のスキーマ表現 | 済 | `orm::schema_of<User>()` | reflection の結果を保持 |
+| `orm` | `IndexDef` | 複合 index / unique | 済 | `composite_unique("a,b")` | `Table` が一覧を持つ |
 | `orm` | `unwrap_optional` | NULL 可の型の判定 | 済 | 直接は使わない | 部分特殊化 |
-| `orm` | `Codec<T>` | C++ 型と `Value` の変換 | P1 | 独自型は特殊化する | `type`、`encode`、`decode` |
-| `orm` | `Decimal<P,S>`, `Uuid`, `Json` | 標準にない型 | P1 | struct のメンバにする | int64、16 byte 配列、文字列 |
+| `orm` | `Codec<T>` | C++ 型と `Value` の変換 | 済 | 独自型は特殊化する | `type`、`encode`、`decode` |
+| `orm` | `Decimal<P,S>`, `Uuid`, `Json` | 標準にない型 | 済 | struct のメンバにする | int64、16 byte 配列、文字列 |
 | `orm` | `Ident`, `Frag` | 方言非依存の SQL 断片 | 済 | 直接は使わない | 実行直前に quote して `?` を並べる |
 | `orm` | `Expr<T...>`, `Col<M>`, `Order<T>`, `Assign<T>` | 型付き条件式 | 済 (P2 で複数テーブル化) | `col<^^User::id> > 0` | 演算子の多重定義で `Frag` を作る |
 | `orm` | `Query<T>` | 単一テーブルのクエリ | 済 (P2 で追加) | `db.from<User>()` | 条件を貯めて終端操作で実行 |
@@ -559,10 +576,11 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   │   ├── core.cpp             # core.hpp から分離: 済 (0)
 │   │   ├── error.hpp            # エラー分類: 新規 (2)
 │   │   ├── error.cpp            # 新規 (2)
-│   │   ├── schema.hpp           # annotation と reflection: 済 (1)
-│   │   ├── codec.hpp            # 型変換、chrono、enum: 新規 (1)
-│   │   ├── types.hpp            # Decimal, Uuid, Json: 新規 (1)
-│   │   ├── types.cpp            # 新規 (1)
+│   │   ├── schema.hpp           # annotation と reflection: 済
+│   │   ├── codec.hpp            # 型変換、chrono、enum: 済
+│   │   ├── codec.cpp            # 日時の文字列変換: 済
+│   │   ├── types.hpp            # Decimal, Uuid, Json: 済
+│   │   ├── types.cpp            # 済
 │   │   ├── expr.hpp             # 条件式と SQL 断片: db.hpp から分割 (2)
 │   │   ├── query.hpp            # Query, SelectQuery, 集計: db.hpp から分割 (2)
 │   │   ├── db.hpp               # Db と上記の include: 済 (2, 3)
@@ -619,7 +637,7 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   ├── test_tls.cpp             # 証明書の拒否: 済 (0)
 │   ├── tls/
 │   │   └── wrong_ca.pem         # 拒否テスト用の無関係な CA: 済 (0)
-│   ├── test_types.cpp           # 新規 (1)
+│   ├── test_types.cpp           # 型、複合 index とその migration: 済
 │   ├── test_query.cpp           # 新規 (2)
 │   ├── test_relation.cpp        # 新規 (3)
 │   ├── test_introspect.cpp      # 新規 (5)
