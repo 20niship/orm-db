@@ -111,6 +111,21 @@ if(ORM_BUILD_TESTS)
   endif()
   add_test(NAME orm_test COMMAND orm_test)
 
+  # コンパイルに失敗することを確認する。想定した診断が出なければテストは失敗する。
+  function(orm_compile_fail name expected)
+    add_library(compile_fail_${name} OBJECT EXCLUDE_FROM_ALL tests/compile_fail/${name}.cpp)
+    target_link_libraries(compile_fail_${name} PRIVATE orm::core)
+    add_test(NAME compile_fail_${name} COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target compile_fail_${name})
+    set_tests_properties(compile_fail_${name} PROPERTIES
+      PASS_REGULAR_EXPRESSION "${expected}"
+      ENVIRONMENT LC_ALL=C
+      RESOURCE_LOCK build_dir)
+  endfunction()
+  orm_compile_fail(other_table_column "cannot convert 'orm::Expr<Post>' to 'const orm::Expr<User>&'")
+  orm_compile_fail(value_type_mismatch "invalid conversion from 'const char\\*' to 'orm::Col<")
+  orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")
+  orm_compile_fail(runtime_sql_pointer "call to consteval function 'orm::Sql\\(input\\)' is not a constant expression")
+
   if(ORM_WITH_SQLITE)
     add_executable(blog_example examples/blog.cpp)
     target_link_libraries(blog_example PRIVATE orm::orm)
