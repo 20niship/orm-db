@@ -82,6 +82,14 @@ template <class T> struct Assign {
   Value value;
 };
 
+namespace detail {
+// 暗黙変換で値が変わる組み合わせ (1.5 -> 1、int64 -> int32、2 -> true)。整数リテラル (int) は許す。
+template <class A, class V>
+concept lossy = std::is_arithmetic_v<A> && std::is_arithmetic_v<V> &&
+                ((std::is_floating_point_v<A> && std::is_integral_v<V>) || (std::is_same_v<V, bool> && !std::is_same_v<A, bool>) ||
+                 (std::is_integral_v<A> && std::is_integral_v<V> && std::numeric_limits<A>::digits > std::max(std::numeric_limits<V>::digits, std::numeric_limits<int>::digits)));
+} // namespace detail
+
 // select<Row>() の 1 項目。Out は値を受け取る Row のメンバ。
 template <std::meta::info Out, class R, class... T> struct As {
   static constexpr std::meta::info out = Out;
@@ -110,6 +118,12 @@ template <class R, class... T> struct Agg {
   Expr<T...> operator<=(const V& v) const { return cmp(" <= ", v); }
   Expr<T...> operator>(const V& v) const { return cmp(" > ", v); }
   Expr<T...> operator>=(const V& v) const { return cmp(" >= ", v); }
+  template <detail::lossy<V> A> Expr<T...> operator==(A) const = delete;
+  template <detail::lossy<V> A> Expr<T...> operator!=(A) const = delete;
+  template <detail::lossy<V> A> Expr<T...> operator<(A) const = delete;
+  template <detail::lossy<V> A> Expr<T...> operator<=(A) const = delete;
+  template <detail::lossy<V> A> Expr<T...> operator>(A) const = delete;
+  template <detail::lossy<V> A> Expr<T...> operator>=(A) const = delete;
   Order<T...> asc() const { return {Frag(f).add(" ASC")}; }
   Order<T...> desc() const { return {Frag(f).add(" DESC")}; }
   template <std::meta::info Out> As<Out, R, T...> as() const { return {f}; }
@@ -178,6 +192,12 @@ template <std::meta::info M> struct Col {
   Expr<Model> operator<=(const V& v) const { return cmp(" <= ", v); }
   Expr<Model> operator>(const V& v) const { return cmp(" > ", v); }
   Expr<Model> operator>=(const V& v) const { return cmp(" >= ", v); }
+  template <detail::lossy<V> A> Expr<Model> operator==(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator!=(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator<(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator<=(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator>(A) const = delete;
+  template <detail::lossy<V> A> Expr<Model> operator>=(A) const = delete;
 
   Expr<Model> in(const std::vector<V>& values) const {
     Expr<Model> e;
@@ -217,6 +237,7 @@ template <std::meta::info M> struct Col {
   Order<Model> asc() const { return {ref().add(" ASC")}; }
   Order<Model> desc() const { return {ref().add(" DESC")}; }
   Assign<Model> set(const Field& v) const { return {name, to_value(v)}; }
+  template <detail::lossy<V> A> Assign<Model> set(A) const = delete;
   template <std::meta::info Out> As<Out, Field, Model> as() const { return {ref()}; }
 
 private:

@@ -60,6 +60,12 @@ struct Gen {
   }
   static std::string fk_name(const std::string& table, const Column& c) { return "fk_" + table + "_" + c.name; }
 
+  // MySQL は長い名前を拒否する。DDL は rollback できないので、生成の時点で止める。
+  void check_name_length(const std::string& name) const {
+    const auto chars = std::ranges::count_if(name, [](char c) { return (c & 0xC0) != 0x80; });
+    if(d == Dialect::mysql && chars > 64) throw Error("identifier is longer than 64 characters (MySQL): " + name);
+  }
+
   std::string fk(const std::string& table, const Column& c) const {
     return std::format("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}", q(fk_name(table, c)), q(c.name), q(c.ref_table), q(c.ref_column), action(c.on_delete));
   }
@@ -246,6 +252,9 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
 
   const auto new_ix = indexes(now);
   const auto new_fk = foreign_keys(now);
+  for(auto& [name, i] : new_ix) g.check_name_length(name);
+  for(auto& [name, f] : new_fk) g.check_name_length(name);
+  for(auto& [name, ck] : new_ck) g.check_name_length(name);
   std::set<std::string> rebuild; // SQLite は列定義や FK を ALTER できないので作り直す
 
   std::vector<std::string> add_cols, alters, drop_cols;
@@ -262,7 +271,9 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       if(!oc) {
         if(c.pk) throw Error("changing a primary key is not supported: " + t.name);
         if(!c.nullable && c.def.empty()) throw Error("new NOT NULL column needs default_sql or std::optional: " + t.name + "." + c.name);
-        if(sqlite && (!c.ref_table.empty() || !g.check_expr(c).empty())) rebuild.insert(t.name);
+        // SQLite は定数でない DEFAULT を持つ列を ADD COLUMN できない。
+        const bool computed = c.def.starts_with("(") || std::ranges::starts_with(c.def, std::string_view("CURRENT_"), [](char a, char b) { return std::toupper(static_cast<unsigned char>(a)) == b; });
+        if(sqlite && (computed || !c.ref_table.empty() || !g.check_expr(c).empty())) rebuild.insert(t.name);
         add_cols.push_back(alter + "ADD COLUMN " + g.column(c, false));
         continue;
       }
@@ -330,25 +341,50 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   std::set<std::string> readded;
   for(auto& [name, i] : old_ix) {
     if(!find(now, i.table) || rebuild.contains(i.table) || has_same(new_ix, name, i)) continue;
-    // MySQL は FK の列で始まる index を FK に使っていると削除できないので、FK を付け直す。
-    if(mysql)
+    // FK が使っている index は削除できないので、FK を付け直す。MySQL は FK の列で始まる index、
+    // PostgreSQL と MySQL は参照先の unique index が該当する。
+    if(!sqlite)
       for(auto& [fk, f] : old_fk) {
-        if(f.table != i.table || f.column != i.columns.front() || !has_same(new_fk, fk, f) || !readded.insert(fk).second) continue;
-        out.push_back("ALTER TABLE " + g.q(f.table) + " DROP FOREIGN KEY " + g.q(fk));
+        const bool child = mysql && f.table == i.table && f.column == i.columns.front();
+        const bool parent = i.unique && i.columns.size() == 1 && f.ref_table == i.table && f.ref_column == i.columns.front();
+        if(!(child || parent) || !has_same(new_fk, fk, f) || !readded.insert(fk).second) continue;
+        out.push_back("ALTER TABLE " + g.q(f.table) + (mysql ? " DROP FOREIGN KEY " : " DROP CONSTRAINT ") + g.q(fk));
         add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
       }
     out.push_back("DROP INDEX " + g.q(name) + (mysql ? " ON " + g.q(i.table) : ""));
   }
 
-  for(auto* t : sorted(created)) out.push_back(g.create_table(*t, t->name));
   auto keep = [&](std::vector<std::string>& v) {
     for(auto& s : v) {
       const bool rebuilt = std::ranges::any_of(rebuild, [&](auto& t) { return s.starts_with("ALTER TABLE " + g.q(t) + " "); });
       if(!rebuilt) out.push_back(std::move(s));
     }
   };
+  // FK の参照先になる unique index は、FK より先に作る。
+  auto create_index = [&](const std::string& name, const Index& i) {
+    std::string columns;
+    for(auto& c : i.columns) columns += (columns.empty() ? "" : ", ") + g.q(c);
+    out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + columns + ")");
+  };
   keep(add_cols);
   keep(alters);
+  for(auto& [name, i] : new_ix)
+    if(find(old, i.table) && !rebuild.contains(i.table) && !has_same(old_ix, name, i)) create_index(name, i);
+  for(auto* t : sorted(created)) {
+    // 自テーブルの unique 列への FK は、index を作った後で追加する (SQLite は CREATE TABLE に含める)。
+    Table table = *t;
+    std::vector<std::string> self_fks;
+    for(auto& c : table.columns) {
+      if(sqlite || c.ref_table != table.name || table.find(c.ref_column)->pk) continue;
+      self_fks.push_back("ALTER TABLE " + g.q(table.name) + " ADD " + g.fk(table.name, c));
+      c.ref_table.clear();
+      c.composite = true; // MySQL の列の型を index を付けられるもののままにする
+    }
+    out.push_back(g.create_table(table, table.name));
+    for(auto& [name, i] : new_ix)
+      if(i.table == table.name) create_index(name, i);
+    std::ranges::move(self_fks, std::back_inserter(out));
+  }
   keep(add_fks);
   keep(drop_cols);
   // 列の追加と型変更の後で CHECK を付ける。新規テーブルは CREATE TABLE に含めている。
@@ -368,6 +404,16 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       if(o.find(c.name)) cols += (cols.empty() ? "" : ", ") + g.q(c.name);
     out.push_back(g.create_table(t, tmp));
     out.push_back("INSERT INTO " + g.q(tmp) + " (" + cols + ") SELECT " + cols + " FROM " + g.q(name));
+    // AUTOINCREMENT の採番位置を引き継ぐ。引き継がないと削除した行の id が再利用される。
+    if(std::ranges::any_of(t.columns, &Column::auto_inc)) {
+      const auto literal = [](const std::string& s) {
+        std::string r = "'";
+        for(char c : s) r += c == '\'' ? "''" : std::string(1, c);
+        return r + "'";
+      };
+      out.push_back("DELETE FROM sqlite_sequence WHERE name = " + literal(tmp) + " AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = " + literal(name) + ")");
+      out.push_back("INSERT INTO sqlite_sequence (name, seq) SELECT " + literal(tmp) + ", seq FROM sqlite_sequence WHERE name = " + literal(name));
+    }
     out.push_back("DROP TABLE " + g.q(name));
     out.push_back("ALTER TABLE " + g.q(tmp) + " RENAME TO " + g.q(name));
   }
@@ -376,12 +422,8 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   std::ranges::reverse(drops);
   for(auto* t : drops) out.push_back("DROP TABLE " + g.q(t->name));
 
-  for(auto& [name, i] : new_ix) {
-    if(!rebuild.contains(i.table) && has_same(old_ix, name, i)) continue;
-    std::string columns;
-    for(auto& c : i.columns) columns += (columns.empty() ? "" : ", ") + g.q(c);
-    out.push_back(std::string("CREATE ") + (i.unique ? "UNIQUE " : "") + "INDEX " + g.q(name) + " ON " + g.q(i.table) + " (" + columns + ")");
-  }
+  for(auto& [name, i] : new_ix)
+    if(rebuild.contains(i.table)) create_index(name, i);
   return plan;
 }
 

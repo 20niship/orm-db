@@ -390,6 +390,7 @@ cmake --build build && ctest --test-dir build
 | retry、statement timeout、プール取得の timeout | 3 DB で成功 |
 | 2 接続の deadlock と再試行 | PostgreSQL と MariaDB で成功 |
 | 未 join の列、`select` の割り当て漏れと型違い、無関係な FK の join | コンパイルエラーになる (CTest) |
+| `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
@@ -403,7 +404,10 @@ cmake --build build && ctest --test-dir build
 
 - phase 1 と 2 の変更は、本物の MySQL サーバーと Linux では未確認である。特に MySQL 向けの upsert 構文 (行の別名) と `max_execution_time` は MariaDB では通らない経路である。
 - `migrate::apply()` は transaction 内では例外になる。
-- 整数や浮動小数の列との比較は C++ の暗黙変換を受け付ける (`col<^^User::id> == 1.5` は切り捨てられる)。
+- 値が変わる数値の変換 (`col<^^User::id> == 1.5`、`int64_t` の値と `int` の列の比較や `set`) はコンパイルエラーになる。
+- 文字列の `==`、unique 制約、`like` の大文字小文字の扱いは DB で異なる。MySQL / MariaDB の既定の照合順序は `==` と unique でも区別しない。
+- PostgreSQL は文が失敗した transaction を続けられない。例外を握りつぶして進んでも `transaction()` は最後に例外を投げる。失敗を許す場合は内側の `transaction()` で囲む。
+- MySQL / MariaDB は deadlock で transaction 全体を rollback する。transaction 内で例外を握りつぶさない。
 - 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
 - DB を手で変更したずれ (drift) は、phase 5 まで検出できない。
 - MySQL の `insert` は、phase 4 まで DB の DEFAULT 値を返さない。

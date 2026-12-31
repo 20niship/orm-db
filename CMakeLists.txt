@@ -104,7 +104,8 @@ if(ORM_BUILD_TESTS)
   set(DOCTEST_WITH_TESTS OFF CACHE BOOL "")
   FetchContent_MakeAvailable(doctest)
 
-  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_types.cpp tests/test_query.cpp tests/test_tls.cpp)
+  add_executable(orm_test tests/main.cpp tests/test_core.cpp tests/test_crud.cpp tests/test_migrate.cpp tests/test_types.cpp tests/test_query.cpp tests/test_tls.cpp
+    tests/test_review.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
   if(NOT ORM_WITH_POSTGRES)
@@ -131,6 +132,8 @@ if(ORM_BUILD_TESTS)
   orm_compile_fail(select_not_optional "member type does not match the expression")
   orm_compile_fail(unrelated_join "join needs exactly one of the two tables")
   orm_compile_fail(value_type_mismatch "invalid conversion from 'const char\\*' to 'orm::Col<")
+  orm_compile_fail(lossy_numeric_comparison "use of deleted function")
+  orm_compile_fail(lossy_aggregate_comparison "use of deleted function")
   orm_compile_fail(runtime_sql_string "no matching function for call to 'orm::Db::query\\(")
   orm_compile_fail(runtime_sql_pointer "call to consteval function 'orm::Sql\\(input\\)' is not a constant expression")
 

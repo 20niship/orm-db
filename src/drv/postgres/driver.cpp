@@ -30,7 +30,8 @@ PostgresDriver::~PostgresDriver() {
 }
 
 Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
-  const std::string text = params.empty() ? std::string(sql) : to_dollar_placeholders(sql);
+  // bind 値がなくても `??` を `?` にする。
+  const std::string text = to_dollar_placeholders(sql);
   std::vector<std::string> storage(params.size());
   std::vector<const char*> values(params.size(), nullptr);
   std::vector<int> lengths(params.size(), 0), formats(params.size(), 0);

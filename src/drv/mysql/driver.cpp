@@ -29,8 +29,14 @@ MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(mysql_init(nullptr)) {
   }
   mariadb_ = std::string_view(mysql_get_server_info(conn_)).contains("MariaDB");
   // 識別子の quote と文字列の解釈をサーバー設定に依存させない。
-  exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
-  exec("SET SESSION time_zone = '+00:00'");
+  // constructor が例外を投げると destructor は呼ばれないので、ここで閉じる。
+  try {
+    exec("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'");
+    exec("SET SESSION time_zone = '+00:00'");
+  } catch(...) {
+    mysql_close(conn_);
+    throw;
+  }
 }
 
 MysqlDriver::~MysqlDriver() {

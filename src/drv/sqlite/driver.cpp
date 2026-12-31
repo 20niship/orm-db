@@ -9,8 +9,14 @@ SqliteDriver::SqliteDriver(const std::string& path) {
     throw ConnectionError("sqlite open: " + msg);
   }
   sqlite3_busy_timeout(db_, 5000);
-  exec("PRAGMA foreign_keys = ON");
-  exec("PRAGMA journal_mode = WAL");
+  // constructor が例外を投げると destructor は呼ばれないので、ここで閉じる。
+  try {
+    exec("PRAGMA foreign_keys = ON");
+    exec("PRAGMA journal_mode = WAL");
+  } catch(...) {
+    sqlite3_close_v2(db_);
+    throw;
+  }
 }
 
 SqliteDriver::~SqliteDriver() {
