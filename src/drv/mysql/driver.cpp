@@ -101,6 +101,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
   if(mysql_stmt_param_count(st.get()) != params.size()) throw Error("mysql: parameter count mismatch");
 
   std::vector<MYSQL_BIND> in(params.size()); // 値初期化でゼロ埋め
+  std::vector<std::string> decimals(params.size());
   for(std::size_t i = 0; i < params.size(); ++i) {
     const Value& v = params[i];
     MYSQL_BIND& b = in[i];
@@ -114,6 +115,12 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
       b.buffer_type = MYSQL_TYPE_STRING;
       b.buffer = const_cast<char*>(s->data());
       b.buffer_length = s->size();
+    } else if(auto* x = std::get_if<Scaled>(&v)) {
+      // 文字列として渡すと DECIMAL との比較が浮動小数になるので、DECIMAL と指定する。
+      decimals[i] = to_string(*x);
+      b.buffer_type = MYSQL_TYPE_NEWDECIMAL;
+      b.buffer = decimals[i].data();
+      b.buffer_length = decimals[i].size();
     } else if(auto* bl = std::get_if<Blob>(&v)) {
       b.buffer_type = MYSQL_TYPE_BLOB;
       // 空 Blob の data() は nullptr になりうる。そのまま渡すと NULL として扱われる。

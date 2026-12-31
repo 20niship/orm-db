@@ -63,7 +63,59 @@ struct Item {
 };
 } // namespace e4
 
+using Money = orm::Decimal<12, 2>;
+struct Wallet {
+  [[= orm::primary_key]] std::int64_t id;
+  Money balance;
+  std::optional<orm::Decimal<18, 0>> big;
+  orm::Decimal<18, 18> tiny;
+};
+struct Total {
+  Money total;
+};
+
 } // namespace
+
+TEST_CASE("Decimal の文字列表現と桁あふれ") {
+  CHECK(Money::parse("10.5").raw() == 1050);
+  CHECK(Money::parse("-0.05").str() == "-0.05");
+  CHECK(Money::parse("7.5000").str() == "7.50");
+  CHECK(orm::Decimal<5, 0>::parse("-42").str() == "-42");
+  for(const char* bad : {"", "-", ".5", "1.", "1.001", "1e3", " 1", "+1", "10000000000", "99999999999999999999"}) CHECK_THROWS_AS(Money::parse(bad), orm::Error);
+  const auto max = Money::parse("9999999999.99");
+  CHECK_THROWS_AS(max + Money::parse("0.01"), orm::Error);
+  CHECK_THROWS_AS(Money::from_raw(-max.raw() - 1), orm::Error);
+}
+
+TEST_CASE("Decimal は往復し、大小比較と合計が一致する") {
+  const auto large = orm::Decimal<18, 0>::parse("999999999999999999");
+  const auto tiny = orm::Decimal<18, 18>::parse("0.123456789012345678");
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      create<Wallet>(db, backend.name);
+      CHECK(db.insert(Wallet{1, Money::parse("10.50"), large, tiny}).balance == Money::parse("10.5"));
+      db.insert(Wallet{2, Money::parse("9.99"), {}, {}});
+      db.insert(Wallet{3, Money::parse("-100.01"), large - orm::Decimal<18, 0>::from_raw(1), {}});
+
+      const auto read = db.from<Wallet>().where(col<^^Wallet::id> == 1).first();
+      REQUIRE(read.has_value());
+      CHECK(read->big == large);
+      CHECK(read->tiny == tiny);
+      // 17 桁を超えても丸めずに比較する。
+      CHECK(db.from<Wallet>().where(col<^^Wallet::big> == large).count() == 1);
+      CHECK(db.from<Wallet>().where(col<^^Wallet::tiny> == tiny).count() == 1);
+      CHECK(db.from<Wallet>().where(col<^^Wallet::balance> > Money::parse("9.99")).count() == 1);
+      CHECK(db.from<Wallet>().where(col<^^Wallet::balance>.in({Money::parse("9.99"), Money::parse("10.50")})).count() == 2);
+      CHECK(db.from<Wallet>().order_by(col<^^Wallet::balance>.asc()).all().at(0).id == 3);
+      const auto sql = "SELECT SUM(balance) AS total FROM " + orm::quote_ident(db.dialect(), "Wallet");
+      const auto sum = db.query(orm::unsafe_sql(sql)).rows.at(0).at(0);
+      CHECK(orm::from_value<Money>(sum) == Money::parse("-79.52"));
+      CHECK(db.query(orm::unsafe_sql("SELECT COUNT(*) FROM " + orm::quote_ident(db.dialect(), "Wallet") + " WHERE balance = ?"), Money::parse("9.99")).rows.at(0).at(0) == orm::Value(std::int64_t{1}));
+      test::drop_tables(db, {"Wallet", "_orm_migrations"});
+    }
+  }
+}
 
 TEST_CASE("enum class は名前で保存し、未知の値は例外") {
   CHECK_THROWS_AS(orm::to_value(static_cast<Role>(99)), orm::Error);

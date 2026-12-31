@@ -142,6 +142,7 @@ template <class T> Table table_of() {
     Column col{c.name, type_of_field<F>(), unwrap_optional<F>::nullable, c.pk, c.auto_inc, c.unique, c.index, c.max_len, c.def, c.ref_table, c.ref_column, c.renamed_from, c.on_delete};
     using C = Codec<typename unwrap_optional<F>::type>;
     if constexpr(requires { C::values(); }) col.values = C::values();
+    if constexpr(requires { C::precision; }) col.precision = C::precision, col.scale = C::scale;
     t.columns.push_back(std::move(col));
   }
   return t;

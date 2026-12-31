@@ -26,6 +26,9 @@ struct Gen {
       case Type::time: return sq ? "TEXT" : pg ? "TIME" : "TIME(6)";
       case Type::enumeration: // MySQL の比較は大文字小文字を区別しないので、他の DB に合わせて binary にする。
         return d == Dialect::mysql ? "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin" : "TEXT";
+      case Type::decimal:
+        if(sq) return "INTEGER"; // 10^scale 倍の整数
+        return std::format("{}({}, {})", pg ? "NUMERIC" : "DECIMAL", c.precision, c.scale);
       case Type::text: break;
     }
     if(c.max_len) return std::format("VARCHAR({})", c.max_len);
@@ -243,6 +246,9 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
         continue;
       }
       if(oc->pk != c.pk || oc->auto_inc != c.auto_inc) throw Error("changing a primary key is not supported: " + t.name);
+      // SQLite の Decimal は 10^scale 倍の整数なので、型や scale を変えると値の意味が変わる。
+      if(sqlite && (oc->type == Type::decimal || c.type == Type::decimal) && (oc->type != c.type || oc->scale != c.scale))
+        throw Error("changing a Decimal type or scale is not supported on SQLite: " + t.name + "." + c.name);
       const bool type_changed = g.type(*oc) != g.type(c);
       const bool null_changed = oc->nullable != c.nullable, def_changed = oc->def != c.def;
       // oc の名前は rename 済みなので、条件式は中身だけが比べられる。

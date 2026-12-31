@@ -29,6 +29,7 @@ orm_library(core
   src/orm/core.cpp
   src/orm/db.cpp
   src/orm/pool.cpp
+  src/orm/types.cpp
   src/orm/migrate/cli.cpp
   src/orm/migrate/diff.cpp
   src/orm/migrate/runner.cpp

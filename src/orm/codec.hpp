@@ -7,12 +7,12 @@
 #include <optional>
 #include <type_traits>
 
-#include "orm/core.hpp"
+#include "orm/types.hpp"
 
 namespace orm {
 
 // 列の型。snapshot に数値で保存するので、追加は末尾にする。
-enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time, enumeration };
+enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time, enumeration, decimal };
 
 // 特殊化には type (列の型)、encode、decode を定義する。NULL (std::optional) は Codec の外で扱う。
 template <class T> struct Codec {
@@ -140,6 +140,17 @@ struct Codec<T> {
       if(s == name) return [:e:];
     }
     throw Error("unknown enum value: " + s);
+  }
+};
+
+template <int P, int S> struct Codec<Decimal<P, S>> {
+  static constexpr Type type = Type::decimal;
+  static constexpr int precision = P, scale = S;
+  static Value encode(Decimal<P, S> v) { return Scaled{v.raw(), S}; }
+  static Decimal<P, S> decode(const Value& v) {
+    // SQLite は 10^S 倍の整数、他の DB は 10 進の文字列を返す。
+    if(auto* i = std::get_if<std::int64_t>(&v)) return Decimal<P, S>::from_raw(*i);
+    return Decimal<P, S>::parse(detail::text_of(v));
   }
 };
 

@@ -39,6 +39,8 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
     if(std::holds_alternative<std::monostate>(v)) continue;
     if(auto* n = std::get_if<std::int64_t>(&v))
       storage[i] = std::to_string(*n);
+    else if(auto* x = std::get_if<Scaled>(&v))
+      storage[i] = to_string(*x);
     else if(auto* d = std::get_if<double>(&v))
       storage[i] = std::format("{}", *d);
     else if(auto* s = std::get_if<std::string>(&v)) {
