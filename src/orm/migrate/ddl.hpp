@@ -33,6 +33,12 @@ public:
   // 型、NULL、DEFAULT のいずれかが変わる列の ALTER を out に足す。
   virtual void alter_column(const std::string&, const Column&, const Column&, std::vector<std::string>&) const {}
 
+  // 主キーの付け外し。SQLite はテーブルを作り直し、MySQL は列の変更と 1 文にするので使わない。
+  virtual void drop_primary_key(const std::string&, std::vector<std::string>&) const {}
+  virtual void add_primary_key(const std::string&, const std::string& /* columns */, std::vector<std::string>&) const {}
+  virtual void drop_identity(const std::string&, const std::string& /* column */, std::vector<std::string>&) const {}
+  virtual void add_identity(const std::string&, const std::string& /* column */, std::vector<std::string>&) const {}
+
   static std::string fk_name(const std::string& table, const Column& c) { return "fk_" + table + "_" + c.name; }
   static std::string check_name(const std::string& table, const Column& c) { return "ck_" + table + "_" + c.name; }
 

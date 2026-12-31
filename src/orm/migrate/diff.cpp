@@ -56,6 +56,21 @@ std::map<std::string, std::pair<std::string, std::string>> checks(const DdlDiale
   return out;
 }
 
+// 主キーの列と、採番するかどうか。
+std::set<std::pair<std::string, bool>> primary_key(const Table& t) {
+  std::set<std::pair<std::string, bool>> out;
+  for(auto& c : t.columns)
+    if(c.pk) out.emplace(c.name, c.auto_inc);
+  return out;
+}
+
+std::string primary_key_list(const DdlDialect& g, const Table& t) {
+  std::string out;
+  for(auto& c : t.columns)
+    if(c.pk) out += (out.empty() ? "" : ", ") + g.q(c.name);
+  return out;
+}
+
 const Table* find(const Schema& s, std::string_view name) {
   for(auto& t : s)
     if(t.name == name) return &t;
@@ -92,7 +107,7 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
             if(c.name == name) c.composite = true;
   Plan plan;
   auto& out = plan.statements;
-  const bool sqlite = g.rebuilds();
+  const bool sqlite = g.rebuilds(), mysql = d == Dialect::mysql;
 
   // 名前は rename 前に確定させる (DB 上の index/制約名は rename しても変わらない)。
   auto old_ix = indexes(old);
@@ -157,8 +172,28 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   for(auto& [name, ck] : new_ck) g.check_name_length(name);
   std::set<std::string> rebuild; // SQLite は列定義や FK を ALTER できないので作り直す
 
+  std::set<std::string> rekeyed; // 主キーが変わる既存のテーブル
+  for(auto& t : now) {
+    const Table* o = find(old, t.name);
+    if(!o || primary_key(*o) == primary_key(t)) continue;
+    if(primary_key(t).size() > 1 && std::ranges::any_of(t.columns, &Column::auto_inc)) throw Error("auto_increment cannot be part of a composite primary key");
+    rekeyed.insert(t.name);
+    plan.destructive.push_back("change primary key of " + t.name);
+    if(sqlite) rebuild.insert(t.name);
+  }
+  // 参照先が unique でなくなる FK は、適用の途中で失敗するので生成しない。
+  for(auto& [name, f] : new_fk) {
+    if(!rekeyed.contains(f.ref_table)) continue;
+    const Table& t = *find(now, f.ref_table);
+    const bool sole_key = primary_key(t).size() == 1 && t.find(f.ref_column)->pk;
+    const bool unique = std::ranges::any_of(new_ix, [&](auto& kv) { return kv.second.unique && kv.second.table == t.name && kv.second.columns == std::vector{f.ref_column}; });
+    if(!sole_key && !unique) throw Error("referenced column is no longer unique: " + f.ref_table + "." + f.ref_column);
+  }
+
   std::vector<std::string> add_cols, alters, drop_cols;
   std::vector<const Table*> created, dropped;
+  // 型が変わる列 (テーブル名, 列名)。FK の片側だけは変えられないので、FK を付け直す。
+  std::set<std::pair<std::string, std::string>> retyped;
   for(auto& t : now) {
     const Table* o = find(old, t.name);
     if(!o) {
@@ -166,18 +201,23 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       continue;
     }
     const std::string alter = "ALTER TABLE " + g.q(t.name) + " ";
+    // MySQL は、キーのない AUTO_INCREMENT の列を残せないので、主キーと列の変更を 1 文にする。
+    const bool combine = mysql && rekeyed.contains(t.name);
+    std::vector<std::string> clauses;
+    if(combine && !primary_key(*o).empty()) clauses.push_back("DROP PRIMARY KEY");
     for(auto& c : t.columns) {
       const Column* oc = o->find(c.name);
       if(!oc) {
-        if(c.pk) throw Error("changing a primary key is not supported: " + t.name);
-        if(!c.nullable && c.def.empty()) throw Error("new NOT NULL column needs default_sql or std::optional: " + t.name + "." + c.name);
+        if(!c.nullable && c.def.empty() && !c.auto_inc) throw Error("new NOT NULL column needs default_sql or std::optional: " + t.name + "." + c.name);
         // SQLite は定数でない DEFAULT を持つ列を ADD COLUMN できない。
         const bool computed = c.def.starts_with("(") || std::ranges::starts_with(c.def, std::string_view("CURRENT_"), [](char a, char b) { return std::toupper(static_cast<unsigned char>(a)) == b; });
         if(sqlite && (computed || !c.ref_table.empty() || !g.check_expr(c).empty())) rebuild.insert(t.name);
-        add_cols.push_back(alter + "ADD COLUMN " + g.column(c, false));
+        if(combine)
+          clauses.push_back("ADD COLUMN " + g.column(c, false));
+        else
+          add_cols.push_back(alter + "ADD COLUMN " + g.column(c, false));
         continue;
       }
-      if(oc->pk != c.pk || oc->auto_inc != c.auto_inc) throw Error("changing a primary key is not supported: " + t.name);
       // SQLite の Decimal は 10^scale 倍の整数なので、型や scale を変えると値の意味が変わる。
       if(sqlite && (oc->type == Type::decimal || c.type == Type::decimal) && (oc->type != c.type || oc->scale != c.scale))
         throw Error("changing a Decimal type or scale is not supported on SQLite: " + t.name + "." + c.name);
@@ -191,22 +231,34 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
         if(!g.check_expr(c).empty() && !widened) plan.destructive.push_back("add or narrow CHECK on " + t.name + "." + c.name);
         if(sqlite) rebuild.insert(t.name);
       }
-      if(!type_changed && !null_changed && !def_changed) continue;
+      // MySQL の AUTO_INCREMENT は列定義の一部。
+      const bool auto_changed = mysql && oc->auto_inc != c.auto_inc;
+      if(!type_changed && !null_changed && !def_changed && !auto_changed) continue;
+      if(type_changed) retyped.emplace(t.name, c.name);
       if(type_changed) plan.destructive.push_back("change type of " + t.name + "." + c.name);
       if(null_changed && !c.nullable) plan.destructive.push_back("set NOT NULL on " + t.name + "." + c.name);
       if(sqlite) {
         rebuild.insert(t.name);
+      } else if(combine) {
+        clauses.push_back("MODIFY COLUMN " + g.column(c, false));
       } else {
         g.alter_column(t.name, *oc, c, alters);
       }
     }
     for(auto& oc : o->columns) {
       if(t.find(oc.name)) continue;
-      if(oc.pk) throw Error("changing a primary key is not supported: " + t.name);
       plan.destructive.push_back("drop column " + t.name + "." + oc.name);
       if(sqlite && (!oc.ref_table.empty() || !g.check_expr(oc).empty())) rebuild.insert(t.name);
-      drop_cols.push_back(alter + "DROP COLUMN " + g.q(oc.name));
+      if(combine)
+        clauses.push_back("DROP COLUMN " + g.q(oc.name));
+      else
+        drop_cols.push_back(alter + "DROP COLUMN " + g.q(oc.name));
     }
+    if(!combine) continue;
+    if(const auto columns = primary_key_list(g, t); !columns.empty()) clauses.push_back("ADD PRIMARY KEY (" + columns + ")");
+    std::string s = alter;
+    for(std::size_t i = 0; i < clauses.size(); ++i) s += (i ? ", " : "") + clauses[i];
+    alters.push_back(std::move(s));
   }
   for(auto& o : old)
     if(!find(now, o.name)) dropped.push_back(&o), plan.destructive.push_back("drop table " + o.name);
@@ -233,6 +285,17 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
       add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
   }
   std::set<std::string> readded;
+  // 主キーや FK の列の型を変える間は、関係する FK を外す。内容が変わる FK は上で扱っている。
+  if(!sqlite)
+    for(auto& [name, f] : old_fk) {
+      const bool affected = rekeyed.contains(f.table) || rekeyed.contains(f.ref_table) || retyped.contains({f.table, f.column}) || retyped.contains({f.ref_table, f.ref_column});
+      if(!affected) continue;
+      const bool kept = find(now, f.table);
+      if(kept && !has_same(new_fk, name, f)) continue;
+      out.push_back(g.drop_foreign_key(f.table, name));
+      readded.insert(name);
+      if(kept) add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
+    }
   for(auto& [name, i] : old_ix) {
     if(!find(now, i.table) || rebuild.contains(i.table) || has_same(new_ix, name, i)) continue;
     // FK が使っている index は削除できないので、FK を付け直す。MySQL は FK の列で始まる index、
@@ -246,6 +309,22 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
         add_fks.push_back("ALTER TABLE " + g.q(f.table) + " ADD " + g.fk(f.table, *find(now, f.table)->find(f.column)));
       }
     out.push_back(g.drop_index(name, i.table));
+  }
+  // PostgreSQL は、採番と主キーの制約を列の変更の前に外し、後で付ける。
+  std::vector<std::string> add_keys;
+  for(auto& name : rekeyed) {
+    const Table& t = *find(now, name);
+    const Table& o = *find(old, name);
+    if(!primary_key(o).empty()) g.drop_primary_key(name, out);
+    for(auto& c : t.columns) {
+      const Column* oc = o.find(c.name);
+      if(oc && oc->auto_inc && !c.auto_inc) g.drop_identity(name, c.name, out);
+    }
+    g.add_primary_key(name, primary_key_list(g, t), add_keys);
+    for(auto& c : t.columns) {
+      const Column* oc = o.find(c.name);
+      if(oc && !oc->auto_inc && c.auto_inc) g.add_identity(name, c.name, add_keys);
+    }
   }
 
   auto keep = [&](std::vector<std::string>& v) {
@@ -262,6 +341,7 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
   };
   keep(add_cols);
   keep(alters);
+  std::ranges::move(add_keys, std::back_inserter(out));
   for(auto& [name, i] : new_ix)
     if(find(old, i.table) && !rebuild.contains(i.table) && !has_same(old_ix, name, i)) create_index(name, i);
   for(auto* t : sorted(created)) {
@@ -297,7 +377,15 @@ Plan diff(Schema old, const Schema& target, Dialect d) {
     for(auto& c : t.columns)
       if(o.find(c.name)) cols += (cols.empty() ? "" : ", ") + g.q(c.name);
     out.push_back(g.create_table(t, tmp));
-    out.push_back("INSERT INTO " + g.q(tmp) + " (" + cols + ") SELECT " + cols + " FROM " + g.q(name));
+    // SQLite の INTEGER PRIMARY KEY は NULL を採番するので、NULL の行があれば型の不一致で失敗させる。
+    std::string source;
+    for(auto& c : t.columns) {
+      const Column* oc = o.find(c.name);
+      if(!oc) continue;
+      const bool rowid = c.pk && !c.auto_inc && oc->nullable && primary_key(t).size() == 1;
+      source += (source.empty() ? "" : ", ") + (rowid ? "coalesce(" + g.q(c.name) + ", 'NULL in primary key')" : g.q(c.name));
+    }
+    out.push_back("INSERT INTO " + g.q(tmp) + " (" + cols + ") SELECT " + source + " FROM " + g.q(name));
     // AUTOINCREMENT の採番位置を引き継ぐ。引き継がないと削除した行の id が再利用される。
     if(std::ranges::any_of(t.columns, &Column::auto_inc)) {
       const auto literal = [](const std::string& s) {

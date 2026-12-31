@@ -90,6 +90,11 @@ public:
     try {
       // lock の後で作る (PostgreSQL は CREATE TABLE IF NOT EXISTS を同時に実行すると失敗しうる)。
       detail::ensure_history(db);
+      // AUTO_INCREMENT を付ける変更で、MySQL が既存の 0 を振り直さないようにする。
+      if(d_ == Dialect::mysql) {
+        sql_mode_ = db.run("SELECT @@SESSION.sql_mode").rows.at(0).at(0);
+        db.run("SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_AUTO_VALUE_ON_ZERO')");
+      }
       // SQLite のテーブル作り直しは FK を切らないと ON DELETE CASCADE で子が消える。
       if(d_ == Dialect::sqlite) db.run("PRAGMA foreign_keys = OFF");
     } catch(...) {
@@ -106,12 +111,14 @@ private:
     try {
       if(d_ == Dialect::sqlite) db_.run("PRAGMA foreign_keys = ON");
       if(d_ == Dialect::postgres) db_.run("SELECT pg_advisory_unlock(727274)");
+      if(d_ == Dialect::mysql && !std::holds_alternative<std::monostate>(sql_mode_)) db_.run("SET SESSION sql_mode = ?", std::span(&sql_mode_, 1));
       if(d_ == Dialect::mysql) db_.run("SELECT RELEASE_LOCK(CONCAT('orm_migrate:', DATABASE()))");
     } catch(const Error&) { // 接続が切れればロックも解放される
     }
   }
   Db& db_;
   Dialect d_;
+  Value sql_mode_;
 };
 
 void check_foreign_keys(Db& db, const std::string& name) {
