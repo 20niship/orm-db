@@ -96,7 +96,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - **TLS**: PostgreSQL は `sslmode=verify-full`、MySQL は `ssl_ca` を指定する。指定しないと検証されない。
 - **権限**: アプリ用の DB ユーザーには DDL を与えず、migration は別ユーザーで実行する。
 - **認可**: 行単位の権限は `where` で自分で絞る。
-- **エラー文**: MySQL の重複キーエラーは値を含む。利用者にそのまま返さない。
+- **エラー文**: 値を含むサーバーのエラー文 (MySQL の重複キー、各 DB の型や値の誤り) は定型文に置き換える。テーブル名、列名、制約名は含むので、利用者にそのまま返さない。
 - **`default_sql` と `like`**: `default_sql` は SQL そのもの。`like` に利用者入力を渡すと wildcard が効く。
 
 ## 実装方法
@@ -370,10 +370,12 @@ cmake --build build && ctest --test-dir build
 | `ORM_TEST_MYSQL_HOST` / `ORM_TEST_MYSQL_SOCKET` | MySQL / MariaDB の接続先。`_PORT`、`_USER`、`_PASSWORD` も指定できる |
 | `ORM_TEST_REQUIRE_ALL` | 有効な driver の接続先がなければ失敗させる |
 | `ORM_TEST_TLS` | 信頼できない証明書の拒否テストを実行する (サーバー側の TLS が必要)。MySQL は TCP で接続し、`ORM_TEST_MYSQL_TLS_USER` / `_PASSWORD` で別ユーザーにできる |
+| `ORM_TEST_PG_CA` / `ORM_TEST_MYSQL_CA` | サーバー証明書を署名した CA。指定すると、この CA での成功とホスト名の不一致の拒否も確認する。証明書は `tests/tls/gen_certs.sh` で作れる |
+| `ORM_TEST_PG_WRONG_HOST` / `ORM_TEST_MYSQL_WRONG_HOST` | 同じサーバーに届くが、証明書にない名前 (CA を指定した場合は必須) |
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 11 件、うち doctest 37 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 と 2 の変更は CI で未確認である。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 16 件、うち doctest 57 ケース)。CI の結果と書いた行は phase 0 時点のもので、phase 1 と 2 の変更は CI で未確認である。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -392,6 +394,8 @@ cmake --build build && ctest --test-dir build
 | 未 join の列、`select` の割り当て漏れと型違い、無関係な FK の join | コンパイルエラーになる (CTest) |
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
+| 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
+| テスト戦略の T-1〜T-14 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
 | 本物の MySQL 8.4 サーバー (CI) | 成功 |
@@ -405,6 +409,7 @@ cmake --build build && ctest --test-dir build
 - phase 1 と 2 の変更は、本物の MySQL サーバーと Linux では未確認である。特に MySQL 向けの upsert 構文 (行の別名) と `max_execution_time` は MariaDB では通らない経路である。
 - `migrate::apply()` は transaction 内では例外になる。
 - 値が変わる数値の変換 (`col<^^User::id> == 1.5`、`int64_t` の値と `int` の列の比較や `set`) はコンパイルエラーになる。
+- NULL は昇順で先頭、降順で末尾に並ぶ (PostgreSQL では `NULLS FIRST` / `NULLS LAST` を付けて揃える)。生SQL の並びは DB の既定のままになる。
 - 文字列の `==`、unique 制約、`like` の大文字小文字の扱いは DB で異なる。MySQL / MariaDB の既定の照合順序は `==` と unique でも区別しない。
 - PostgreSQL は文が失敗した transaction を続けられない。例外を握りつぶして進んでも `transaction()` は最後に例外を投げる。失敗を許す場合は内側の `transaction()` で囲む。
 - MySQL / MariaDB は deadlock で transaction 全体を rollback する。transaction 内で例外を握りつぶさない。
@@ -421,6 +426,72 @@ cmake --build build && ctest --test-dir build
 - self join、サブクエリ、UNION、window 関数 (生SQL で書く)
 - 複合 FK、19 桁以上の Decimal
 - read replica への振り分け、async の cancel、DB の非同期プロトコル
+
+## テスト戦略
+
+既存 OSS は本物の DB matrix、生成結果の snapshot、「2 回目の差分が空」の確認、脆弱性ごとの回帰テストを組み合わせている。本ライブラリは下の T-1〜T-28 を doctest と CTest だけで実装する。調査は 2026-12-31 に各リポジトリの既定ブランチで行った。見つからなかった手法は、存在しないとは断定しない。
+
+### OSS ごとのテスト手法
+
+| OSS | テストの層と DB matrix | migration・introspection の検証 | セキュリティ・回帰 |
+| --- | --- | --- | --- |
+| Prisma engines | `expect!` の snapshot を多用。[schema engine の CI](https://github.com/prisma/prisma-engines/blob/main/.github/workflows/test-schema-engine.yml) は SQLite、PostgreSQL、MySQL、MSSQL など | [再実行で差分なし、失敗 migration、drift](https://github.com/prisma/prisma-engines/blob/main/schema-engine/sql-migration-tests/tests/migrations/dev_diagnostic_tests.rs)、[既存データがある場合の警告](https://github.com/prisma/prisma-engines/blob/main/schema-engine/sql-migration-tests/tests/existing_data/mod.rs)、[introspection と再 introspection](https://github.com/prisma/prisma-engines/tree/main/schema-engine/sql-introspection-tests) | [advisory lock の並行テスト](https://github.com/prisma/prisma-engines/blob/main/schema-engine/sql-migration-tests/tests/migrations/advisory_locking.rs)。テストに issue 番号を残す |
+| Prisma ORM 8 | [unit / integration / e2e / 型テスト](https://github.com/prisma/orm/blob/main/docs/Testing%20Guide.md)。[CI](https://github.com/prisma/orm/blob/main/.github/workflows/ci.yml) に PostgreSQL、MySQL 8.4、MariaDB 10.11、型の性能、coverage | [適用前の drift 検査を e2e で確認](https://github.com/prisma/orm/blob/main/test/integration/test/cli.migrate-drift-check.e2e.test.ts) | データ消失を防ぐ policy の e2e |
+| SeaORM、SeaQuery、SeaSchema | [CI](https://github.com/SeaQL/sea-orm/blob/master/.github/workflows/rust.yml) で SQLite、PostgreSQL 14 / 16、MySQL lts / 5.7、MariaDB。[性能は SeaQuery の bench](https://github.com/SeaQL/sea-query/tree/master/benches) | [schema sync を実 DB で確認](https://github.com/SeaQL/sea-orm/blob/master/tests/schema_sync_tests.rs)、[migration のテスト](https://github.com/SeaQL/sea-orm/tree/master/sea-orm-migration/tests)、[作ったテーブルを discovery して比較](https://github.com/SeaQL/sea-schema/tree/master/tests/live) | [Debug 出力の接続パスワードを伏せる unit test](https://github.com/SeaQL/sea-orm/blob/master/src/database/mod.rs)。[issue ごとの再現 crate を CI で実行](https://github.com/SeaQL/sea-orm/tree/master/issues) |
+| SQLAlchemy | SQL 文字列の assert と実 DB。[nox で DB を切り替える](https://github.com/sqlalchemy/sqlalchemy/blob/main/noxfile.py) (GitHub Actions は SQLite のみ)。[呼び出し回数とメモリの性能回帰](https://github.com/sqlalchemy/sqlalchemy/tree/main/test/aaa_profiling) | [reflection の共通テスト群](https://github.com/sqlalchemy/sqlalchemy/blob/main/lib/sqlalchemy/testing/suite/test_reflection.py) を各 dialect で実行 | [識別子の quote](https://github.com/sqlalchemy/sqlalchemy/blob/main/test/sql/test_quote.py)、[LIKE の autoescape](https://github.com/sqlalchemy/sqlalchemy/blob/main/test/sql/test_operators.py)、[ログの bind 値を隠す](https://github.com/sqlalchemy/sqlalchemy/blob/main/test/engine/test_logging.py)、[再接続](https://github.com/sqlalchemy/sqlalchemy/blob/main/test/engine/test_reconnect.py) |
+| Alembic | SQLAlchemy の試験基盤を使い、sqlite、postgresql、mysql などを [nox の引数で選ぶ](https://github.com/sqlalchemy/alembic/blob/main/noxfile.py) | [autogenerate の差分を比較し、変更なしなら空になることを確認](https://github.com/sqlalchemy/alembic/tree/main/alembic/testing/suite)。[`check`](https://github.com/sqlalchemy/alembic/blob/main/alembic/command.py)[ コマンド](https://github.com/sqlalchemy/alembic/blob/main/alembic/command.py) で未反映の差分を失敗にする | 引用符を含む comment や default の出力テスト |
+| sqlx | [PostgreSQL 13 / 17 と TLS 実装の matrix](https://github.com/transact-rs/sqlx/blob/main/.github/workflows/sqlx.yml)。[trybuild の compile-fail](https://github.com/transact-rs/sqlx/tree/main/tests/ui) | [可逆 migration、transaction なし、失敗時の lock 解放](https://github.com/transact-rs/sqlx/blob/main/tests/postgres/migrate.rs) | [4 GiB の長さ overflow を再現する回帰テスト](https://github.com/transact-rs/sqlx/blob/main/tests/postgres/rustsec.rs)。CI は `verify-ca` / `verify-full` でも接続 |
+| GORM | [実 DB matrix](https://github.com/go-gorm/gorm/blob/master/.github/workflows/tests.yml) (SQLite、MySQL、MariaDB、PostgreSQL、SQL Server、TiDB、GaussDB)。[`go test -race`](https://github.com/go-gorm/gorm/blob/master/tests/tests_all.sh) | [AutoMigrate の型・index・予約語・特殊な名前](https://github.com/go-gorm/gorm/blob/master/tests/migrate_test.go) | 並行テスト (prepared statement、many2many) |
+| ent | [unit は ](https://github.com/ent/ent/blob/master/.github/workflows/ci.yml)[`-race`](https://github.com/ent/ent/blob/master/.github/workflows/ci.yml)[、統合は MySQL / MariaDB / PostgreSQL の複数版](https://github.com/ent/ent/blob/master/.github/workflows/ci.yml)。生成コードが commit と一致することも確認 | [v1→v2 の適用後、2 回目は何も作らず、rename した列の値が残る](https://github.com/ent/ent/blob/master/entc/integration/migrate/migrate_test.go)。CI は master で作った DB に HEAD を適用 | [LIKE の escape を SQL と bind 値で固定](https://github.com/ent/ent/blob/master/dialect/sql/builder_test.go) |
+| sqlpp23 | [SQL 出力の一致](https://github.com/rbock/sqlpp23/tree/main/tests/core/serialize)、[`PASS_REGULAR_EXPRESSION`](https://github.com/rbock/sqlpp23/tree/main/tests/core/asserts)[ による compile-fail](https://github.com/rbock/sqlpp23/tree/main/tests/core/asserts)、[接続プールの多 thread テスト](https://github.com/rbock/sqlpp23/blob/main/tests/include/sqlpp23/tests/core/connection_pool_tests.h)。CI 設定はリポジトリに見つからず未確認 | migration 機能なし | compile-fail で誤用を防ぐ |
+
+fuzz と property test は、調査した範囲では専用の仕組みを確認できなかった。
+
+### 脆弱性から学ぶ回帰テスト
+
+| 事例 | 原因 | 本ライブラリで確認すること |
+| --- | --- | --- |
+| [SQLAlchemy GHSA-r8f3-r58r-x62g](https://github.com/sqlalchemy/sqlalchemy/security/advisories/GHSA-r8f3-r58r-x62g) (2026-12) | 内部 placeholder の置換が、quote 済みの識別子の中も書き換えた | `?` や引用符を含む識別子が `$n` 変換で変わらない (T-1、T-5) |
+| [SQLx GHSA-xmrp-424f-vfpx](https://github.com/advisories/GHSA-xmrp-424f-vfpx) | 4 GiB 超の値で protocol の長さが切り詰められた | 長さの `int` への cast を検査する (T-10) |
+| [SQLAlchemy CVE-2019-7164](https://github.com/advisories/GHSA-887w-45rq-vxgf)、[CVE-2019-7548](https://github.com/advisories/GHSA-38fc-9xqv-7f7q) | `order_by` / `group_by` に渡した文字列から SQL injection | 文字列を受ける API がないことを compile-fail で固定 (T-9) |
+| [Drizzle CVE-2026-39356](https://github.com/drizzle-team/drizzle-orm/security/advisories/GHSA-gpj5-g38j-94v9) | 識別子の escape 漏れ | 3 DB で敵対的な識別子を往復する (T-1) |
+
+### 実装するテスト
+
+状態は「済」(現行テストで確認)、「一部」、「未」の 3 つ。3 DB は SQLite、PostgreSQL、MySQL / MariaDB。phase 0、1 の機能を対象にする未実装テストは、作業中の phase 2 で追加する。
+
+| ID | 内容 | 観点 | 対象 DB | phase | 状態 |
+| --- | --- | --- | --- | --- | --- |
+| T-1 | 引用符、backtick、`?`、空白、予約語、非 ASCII を含むテーブル名と列名で migration と CRUD が通る。NUL は例外 | 識別子の quote | 3 DB | 2 | 済 |
+| T-2 | injection 文字列を insert、where、`IN`、update、upsert、生SQL の bind で往復し、値が一致してテーブルが残る | SQL injection | 3 DB | 2 | 済 |
+| T-3 | `contains` / `starts_with` / `ends_with` に `%` `_` `!` `\\` を含む値を渡し、字面どおりの行だけが返る | LIKE の wildcard | 3 DB | 2 | 済 |
+| T-4 | TEXT の NUL と不正 UTF-8 は、DB ごとに例外か完全な往復かを固定し、黙って切り詰めない。Blob は全 256 値が往復する | 不正入力 | 3 DB | 2 | 済 |
+| T-5 | `?`→`$n` 変換の表テスト: 引用符の中、入れ子の block comment、数字を含む dollar quote、`E''`、未終端。現行は入れ子 comment と数字入り tag が未対応なので修正も行う | unit / 回帰 | PostgreSQL (接続不要) | 2 | 済 |
+| T-6 | 生SQL の複文は例外になり、2 文目は実行されない | stacked query | 3 DB | 2 | 済 |
+| T-7 | 例外文と `on_query` に bind 値と接続パスワードが含まれない。MySQL の重複キーエラーは値を含むため、除去するか仕様として固定する | 秘密の漏れ | 3 DB | 2 | 済 |
+| T-8 | TLS: 誤った CA の拒否 (済) に加え、ホスト名不一致の拒否と、正しい CA での成功 | TLS | PostgreSQL、MySQL / MariaDB | 2 | 済 |
+| T-9 | compile-fail: join、射影の型違いと未 join、文字列の列名を `order_by` / `group_by` に渡せないこと | compile-fail | 接続不要 | 2 | 済 |
+| T-10 | `INT_MAX` を超える長さは例外にする (PostgreSQL の値の長さ、SQLite の SQL 長)。長さ検査を関数に分けて、巨大な確保なしで試す | overflow | SQLite、PostgreSQL | 2 | 済 |
+| T-11 | 代表的なクエリ (join、集計、upsert、paging) の生成 SQL を `on_query` で取り、方言ごとの期待文字列と比較する | snapshot | 3 DB | 2 | 済 |
+| T-12 | 同じ fixture とクエリが 3 DB で同じ結果になる: NULL の並び、大文字小文字、空集合の集計、`limit` / `offset` | 方言差 | 3 DB | 2 | 一部 |
+| T-13 | 並行: 直列化失敗と deadlock の retry、行 lock、同時 upsert、`Pool` を多 thread で枯渇させる | 並行 | 3 DB | 2 | 済 |
+| T-14 | 接続をサーバー側で切ると `ConnectionError` になり、`Pool` は壊れた接続を再利用しない | 失敗復旧 | PostgreSQL、MySQL / MariaDB | 2 | 済 |
+| T-15 | relation: SQL の回数が行数に比例しない。子の失敗で親も rollback される | 統合 / 性能 | 3 DB | 3 | 未 |
+| T-16 | 全型・制約・index を持つモデルを apply した後、`generate` が何も作らず、2 回目の `apply` も空 | 差分の冪等性 | 3 DB | 4 | 一部 |
+| T-17 | up → down → up でスキーマが一致し、rename した列と残る列のデータが保たれる | 往復 | 3 DB | 4 | 未 |
+| T-18 | 行がある状態で型変更、NOT NULL 化、主キー変更、テーブル作り直しを行う。適用できない変更は失敗し、元の行が残る | データ保持 | 3 DB | 4 | 一部 |
+| T-19 | 途中で失敗する `up.sql`: SQLite と PostgreSQL は全部戻る。MySQL は失敗を記録して以降を止める。lock は解放される | 失敗復旧 | 3 DB | 4 | 未 |
+| T-20 | 2 接続が同時に `apply` しても、各 migration は 1 回だけ実行される | 並行 | 3 DB | 4 | 未 |
+| T-21 | 旧版で作った `migrations/` を fixture として commit し、現行版で `apply` と `generate` ができる | 互換性 | 3 DB | 4 | 一部 |
+| T-22 | DML 権限だけのユーザーで CRUD は成功し、`apply` は失敗して何も残らない | 最小権限 | PostgreSQL、MySQL / MariaDB | 4 | 未 |
+| T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 未 |
+| T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 未 |
+| T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 未 |
+| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 未 |
+| T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse、`Uuid` / `Decimal` / 日時の parse に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 未 |
+| T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 未 |
+
+ASan / UBSan の CI は導入済みで、追加するテストもその下で実行する。GCC 16 は `-fsanitize=fuzzer` (libFuzzer) を受け付けないことを、GCC 16 の手元の環境で確認した。`-fsanitize-coverage=trace-pc` は使えるが、駆動部を自作する必要があるため、T-27 は coverage を使わない単純な変異にする。
 
 ## 実装 phase
 
