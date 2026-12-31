@@ -168,11 +168,17 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
   std::vector<MYSQL_BIND> res(n);
   std::vector<unsigned long> len(n);
   const std::unique_ptr<Flag[]> null(new Flag[n]());
+  std::vector<double> reals(n);
+  const auto is_real = [&](unsigned i) { return fields[i].type == MYSQL_TYPE_DOUBLE || fields[i].type == MYSQL_TYPE_FLOAT; };
   for(unsigned i = 0; i < n; ++i) {
     out.columns.emplace_back(fields[i].name);
     res[i].buffer_type = MYSQL_TYPE_STRING; // まず長さだけ取り、列ごとに読み直す
     res[i].length = &len[i];
     res[i].is_null = &null[i];
+    if(is_real(i)) { // MariaDB Connector/C は浮動小数の文字列としての長さを返さないので、直接受け取る。
+      res[i].buffer_type = MYSQL_TYPE_DOUBLE;
+      res[i].buffer = &reals[i];
+    }
   }
   check(mysql_stmt_bind_result(st.get(), res.data()));
   check(mysql_stmt_store_result(st.get()));
@@ -182,6 +188,10 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
     for(unsigned i = 0; i < n; ++i) {
       if(null[i]) {
         row.emplace_back();
+        continue;
+      }
+      if(is_real(i)) {
+        row.emplace_back(reals[i]);
         continue;
       }
       std::string s(len[i], '\0');
