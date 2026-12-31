@@ -1,5 +1,6 @@
 // C++ の型と Value の変換。独自の型は Codec<T> を特殊化して追加する。
 #pragma once
+#include <chrono>
 #include <concepts>
 #include <limits>
 #include <optional>
@@ -10,7 +11,7 @@
 namespace orm {
 
 // 列の型。snapshot に数値で保存するので、追加は末尾にする。
-enum class Type { boolean, int32, int64, real, text, blob };
+enum class Type { boolean, int32, int64, real, text, blob, timestamptz, timestamp, date, time };
 
 // 特殊化には type (列の型)、encode、decode を定義する。NULL (std::optional) は Codec の外で扱う。
 template <class T> struct Codec {
@@ -21,6 +22,19 @@ namespace detail {
 [[noreturn]] inline void type_mismatch() {
   throw Error("column type mismatch (or unexpected NULL)");
 }
+inline const std::string& text_of(const Value& v) {
+  if(auto* p = std::get_if<std::string>(&v)) return *p;
+  type_mismatch();
+}
+
+// "YYYY-MM-DD HH:MM:SS[.ffffff]"。端数が 0 なら省くので、文字列の順序と時刻の順序が一致する
+// (SQLite の CURRENT_TIMESTAMP とも同じ形になる)。zone が false なら UTC の印 (+00, Z) を受け付けない。
+std::string format_date(std::chrono::year_month_day d);
+std::string format_time(std::chrono::microseconds t);
+std::string format_datetime(std::chrono::microseconds since_epoch);
+std::chrono::year_month_day parse_date(std::string_view s);
+std::chrono::microseconds parse_time(std::string_view s);
+std::chrono::microseconds parse_datetime(std::string_view s, bool zone);
 } // namespace detail
 
 template <class T>
@@ -67,6 +81,35 @@ template <> struct Codec<Blob> {
     if(auto* p = std::get_if<Blob>(&v)) return *p;
     detail::type_mismatch();
   }
+};
+
+// UTC の時刻。
+template <> struct Codec<std::chrono::sys_time<std::chrono::microseconds>> {
+  using T = std::chrono::sys_time<std::chrono::microseconds>;
+  static constexpr Type type = Type::timestamptz;
+  static Value encode(T v) { return detail::format_datetime(v.time_since_epoch()); }
+  static T decode(const Value& v) { return T(detail::parse_datetime(detail::text_of(v), true)); }
+};
+
+// タイムゾーンなしの時刻。変換せずに保存する。
+template <> struct Codec<std::chrono::local_time<std::chrono::microseconds>> {
+  using T = std::chrono::local_time<std::chrono::microseconds>;
+  static constexpr Type type = Type::timestamp;
+  static Value encode(T v) { return detail::format_datetime(v.time_since_epoch()); }
+  static T decode(const Value& v) { return T(detail::parse_datetime(detail::text_of(v), false)); }
+};
+
+template <> struct Codec<std::chrono::year_month_day> {
+  static constexpr Type type = Type::date;
+  static Value encode(std::chrono::year_month_day v) { return detail::format_date(v); }
+  static std::chrono::year_month_day decode(const Value& v) { return detail::parse_date(detail::text_of(v)); }
+};
+
+// 0 時からの経過時間。0 以上 24 時間未満。
+template <> struct Codec<std::chrono::microseconds> {
+  static constexpr Type type = Type::time;
+  static Value encode(std::chrono::microseconds v) { return detail::format_time(v); }
+  static std::chrono::microseconds decode(const Value& v) { return detail::parse_time(detail::text_of(v)); }
 };
 
 template <class T> struct unwrap_optional {

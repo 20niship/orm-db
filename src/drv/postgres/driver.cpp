@@ -15,6 +15,14 @@ PostgresDriver::PostgresDriver(const std::string& conninfo) : conn_(PQconnectdb(
   }
   PQsetClientEncoding(conn_, "UTF8");
   PQsetNoticeProcessor(conn_, [](void*, const char*) {}, nullptr);
+  // 時刻の解釈と表記をサーバー設定に依存させない。
+  try {
+    exec("SET TIME ZONE 'UTC'");
+    exec("SET DateStyle TO ISO, YMD");
+  } catch(...) {
+    PQfinish(conn_);
+    throw;
+  }
 }
 
 PostgresDriver::~PostgresDriver() {

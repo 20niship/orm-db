@@ -20,6 +20,10 @@ struct Gen {
       case Type::int64: return sq ? "INTEGER" : "BIGINT";
       case Type::real: return sq ? "REAL" : pg ? "DOUBLE PRECISION" : "DOUBLE";
       case Type::blob: return pg ? "BYTEA" : sq ? "BLOB" : "LONGBLOB";
+      case Type::timestamptz: return sq ? "TEXT" : pg ? "TIMESTAMPTZ" : "DATETIME(6)";
+      case Type::timestamp: return sq ? "TEXT" : pg ? "TIMESTAMP" : "DATETIME(6)";
+      case Type::date: return sq ? "TEXT" : "DATE";
+      case Type::time: return sq ? "TEXT" : pg ? "TIME" : "TIME(6)";
       case Type::text: break;
     }
     if(c.max_len) return std::format("VARCHAR({})", c.max_len);
@@ -210,7 +214,8 @@ Plan diff(Schema old, const Schema& now, Dialect d) {
         alters.push_back(alter + "MODIFY COLUMN " + g.column(c, false));
       } else {
         const std::string col = alter + "ALTER COLUMN " + g.q(c.name) + " ";
-        if(type_changed) alters.push_back(col + "TYPE " + g.type(c));
+        // text への変更以外は明示の cast が要る (text への cast は長さ超過を黙って切り詰めるので付けない)。
+        if(type_changed) alters.push_back(col + "TYPE " + g.type(c) + (c.type == Type::text ? "" : " USING " + g.q(c.name) + "::" + g.type(c)));
         if(null_changed) alters.push_back(col + (c.nullable ? "DROP NOT NULL" : "SET NOT NULL"));
         if(def_changed) alters.push_back(col + (c.def.empty() ? "DROP DEFAULT" : "SET DEFAULT " + c.def));
       }
