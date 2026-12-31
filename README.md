@@ -4,7 +4,7 @@ C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (202
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write まで。残りは phase 4〜6 で実装する。
+GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK まで。残りは phase 5、6 で実装する。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -37,8 +37,8 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | async | ○ | ○ | ○ | P6 | `co_await adb.run([](orm::Db& db) { ... })` | worker thread と `Pool` の上の coroutine |
 | 生SQL | ○ | ○ | ○ | 済 | `db.query("SELECT ... WHERE id = ?", id)` | `consteval` の `Sql` 型。実行時文字列は `unsafe_sql` |
 | migration の生成と適用 | ○ | ○ | ○ (Alembic) | 済 | `app generate <name>`、`app apply` | 直前の snapshot との差分から SQL を生成 |
-| down migration | △ | ○ | ○ | P4 | `app rollback` | 生成時に `down.sql` も作る |
-| 主キー変更・循環 FK | — | — | — | P4 | struct を変えて `generate` | SQLite は作り直し、他は制約の付け替え |
+| down migration | △ | ○ | ○ | 済 | `app rollback` | 生成時に `down.sql` も作る |
+| 主キー変更・循環 FK | — | — | — | 済 | struct を変えて `generate` | SQLite は作り直し、他は制約の付け替え |
 | 既存 DB の introspection | ○ | ○ | ○ | P5 | `app pull`、`app baseline`、`app drift` | 各 DB の catalog を `Schema` に変換 |
 | seed | ○ | △ | × | P5 | `app seed` | 利用者の関数を transaction 内で呼ぶ |
 | 日時・Decimal・UUID・JSON・enum 型 | ○ | ○ | ○ | 済 | struct のメンバの型にする | `Codec<T>` が `Value` と相互変換 |
@@ -85,7 +85,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 | ORM leak (filter を利用者が組み立てて秘密列を推測) | [Django で実例が解説されている](https://www.elttam.com/blog/plormbing-your-django-orm/)。[Prisma も同様](https://www.elttam.com/blog/plorming-your-primsa-orm)。対策は許可リスト | request をそのまま filter にする API がない (済。join でも同じ) | 条件は C++ のコードで組み立てる | 列は `col<^^T::m>` のコンパイル時指定 |
 | LIKE の wildcard 注入 | 多くは利用者側で escape | `%` `_` を escape する (済) | `col<^^User::name>.contains(input)` | `ESCAPE '!'` を付ける |
 | 全件 update / delete の事故 | Prisma は `updateMany` などを明示的に呼ぶ | `where` がなければ例外 (済) | 全件は `.all_rows().remove()` | 実行前に条件の有無を検査する |
-| migration でのデータ消失 | Prisma 8 は削除か rename かを確認 | 破壊的変更は許可制 (済。rollback は P4) | `--allow-destructive`、`rollback --allow-data-loss` | 差分計算が破壊的な変更を別の一覧にする |
+| migration でのデータ消失 | Prisma 8 は削除か rename かを確認 | 破壊的変更は許可制 (済) | `--allow-destructive`、`rollback --allow-data-loss` | 差分計算が破壊的な変更を別の一覧にする |
 | migration の同時実行・改変 | 一般に履歴テーブル・checksum・lock で防ぐ | 同じ方式 (済) | `app apply` | SQLite は `BEGIN IMMEDIATE`、他は advisory lock |
 | 既存 DB 由来の名前によるコード注入 | — | 生成コードに不正な名前を書かない (P5) | `app pull` の警告を確認する | C++ の識別子として検査し、文字列は escape する |
 | エラーやログからの漏洩 | 利用者側の設定に依存 | `QueryEvent` に bind 値を含めない (済) | `db.on_query` | PostgreSQL は行の値を含む DETAIL を返さない |
@@ -141,24 +141,36 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 - **upsert**: MySQL は衝突対象の列を指定できず、どの unique key でも発火する。MariaDB と MySQL で構文が違うので接続時に判別する。
 - **insert_many**: 自動採番や DEFAULT で省く列が変わる行と、文字列と Blob が合計 4 MiB を超える分は、別の文に分ける。
 - **エラー分類**: SQLite は拡張結果コード、PostgreSQL は SQLSTATE、MySQL は errno を例外型に変換する。lock 待ちの超過と SQLite の busy も `SerializationFailure` になる。
+- **キーの型**: `parents`、`children`、`related`、`connect`、`create_with` は、FK と参照先の整数の幅が同じでないとコンパイルエラーになる (切り詰めて別の行を返さないように)。
+- **MySQL の insert**: DEFAULT に任せた列がある場合は、同じ transaction の中で主キーを使って読み直す (SELECT の権限が要る)。主キー自体を DEFAULT に任せた行と、主キーのないテーブルは、渡した値を返す。
 - **多対多**: 中間テーブルは 2 つの FK を複合主キーにした struct である (違う形はコンパイルエラー)。`related` は中間テーブルと相手を `IN` で 500 件ずつ読むので、SQL の回数は行数に比例しない。相手の順序は不定である。`connect` は中間テーブルの FK の 2 列だけを挿入し、他の列は DB の DEFAULT になる。中間テーブルに複合主キー以外の unique 制約があると、MySQL / MariaDB ではその衝突も何もせずに終わる (他の DB は `UniqueViolation`)。
 - **nested write**: `create_with` は親と子を 1 transaction で挿入する。子が持っていた FK の値は親のキーで上書きする。採番 id を返すため子は 1 行ずつ挿入するので、SQL の回数は子の数に比例する。
 - **timeout**: PostgreSQL は `statement_timeout`、MariaDB は `max_statement_time`、MySQL は `max_execution_time` (SELECT だけに効く)、SQLite は progress handler を使う。SQLite の lock 待ち (5 秒) は中断できない。超えた文は `orm::Error` になる。
 - **for_update**: SQLite では何もしない。PostgreSQL は `left_join`、`distinct`、`group_by`、集計との併用をエラーにする。
 
-### migration (済と P4, P5)
+### migration (済と P5)
 
 1. `generate`: struct のスキーマと直前の snapshot を比較する。DB 接続は不要。
-2. `migrations/NNNN_name/` に `up.sql` と `schema.snapshot` を書く。P4 で `down.sql` も書く。
-3. `apply`: lock を取り、未適用分を順に実行して履歴テーブルに記録する。
-4. `rollback` (P4): 最後に適用した `down.sql` を実行する。rename は逆向きの RENAME を明示的に出力する。
+2. `migrations/NNNN_name/` に `up.sql`、`down.sql`、`schema.snapshot` を書く。`down.sql` は逆向きの差分で、rename は逆向きの RENAME になる。
+3. `apply`: lock を取り、未適用分を順に実行して履歴テーブルに記録する。適用済みより前の名前の migration が残っている場合は、何も実行しない。
+4. `rollback`: 最後に適用した migration の `down.sql` を実行して、履歴から消す。
 5. `pull` と `baseline` (P5): 既存 DB から struct を生成し、最初の migration を実行せずに適用済みにする。
 
 - SQLite は列の型や FK を ALTER できないため、テーブルを作り直してデータを移す。
-- MySQL の DDL は rollback できない。途中失敗は記録に残して以降を止める。
-- 循環 FK は、PostgreSQL と MySQL ではテーブル作成後に制約を追加する。SQLite は作成文に含める。
-- PostgreSQL の主キー変更には制約名が必要なので、snapshot に記録する。
-- `down.sql` で戻るのはスキーマだけで、削除したデータは戻らない。
+- MySQL の DDL は rollback できない。`apply` や `rollback` が途中で失敗すると、記録に残して以降を止める。
+- 循環 FK は、PostgreSQL と MySQL ではテーブル作成後に制約を追加し、削除の前に外す。SQLite は作成文に含める。
+- 主キーを変える場合は、関係する FK を外して付け直す。PostgreSQL の主キーの制約名は適用時に調べるので、snapshot には持たない。
+- 主キーの変更は、既存の行 (重複や NULL) で失敗しうるので `--allow-destructive` が必要である。
+- MySQL の migration の間は `NO_AUTO_VALUE_ON_ZERO` を付ける (AUTO_INCREMENT を付けるときに、既存の 0 が振り直されないようにする)。
+
+#### rollback の注意
+
+- 戻るのはスキーマだけで、削除したデータは戻らない。削除した列やテーブルは空で作り直される。
+- データが消えうる、または既存の行で失敗しうる `down.sql` は、`--allow-data-loss` がないと実行しない。判定は `down.sql` の先頭のコメントを使うので、手で文を足した場合は自分で確認する。
+- 次の変更は戻せない。`down.sql` に理由が書かれ、`rollback` は何も変えずに止まる: DEFAULT のない NOT NULL 列の削除、rename 前の名前を別の列やテーブルに使う変更、SQLite の Decimal の型の変更を含むもの。
+- 0.1.0 の phase 3 までに作った migration には `down.sql` がないので、戻せない。
+- MySQL は主キーの変更などで途中まで適用して失敗すると、外した FK が戻らないまま残る。手で直すまで参照整合性は保たれないので、本番の前に同じデータの複製で試す。
+- 削除した行の id は、採番の付け直し (主キー変更とその rollback) の後に再利用されうる。
 
 ### async (P6)
 
@@ -212,6 +224,15 @@ struct [[=orm::composite_unique("author_id,title")]] Post {
 struct Tag {
   [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
   std::string name;
+};
+struct Team;  // 循環 FK: 後で定義する struct は、型と列名で参照する
+struct Player {
+  [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
+  [[=orm::references(^^Team, "id")]] std::optional<std::int64_t> team_id;
+};
+struct Team {
+  [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
+  [[=orm::references(^^Player::id)]] std::optional<std::int64_t> captain_id;
 };
 struct UserTag {  // 多対多の中間テーブル
   [[=orm::primary_key, =orm::references(^^User::id, orm::OnDelete::cascade)]] std::int64_t user_id;
@@ -340,10 +361,10 @@ int main(int argc, char** argv) {
 
 | コマンド | 状態 | 内容 |
 | --- | --- | --- |
-| `generate <name> [--allow-destructive]` | 済 | 差分 SQL を作る |
+| `generate <name> [--allow-destructive]` | 済 | 差分の `up.sql` と `down.sql` を作る |
 | `apply` | 済 | 未適用分を適用する |
 | `status` | 済 | 適用状況を表示する |
-| `rollback [--allow-data-loss]` | P4 | 直前の 1 件を戻す。データが消える場合はフラグが必要 |
+| `rollback [--allow-data-loss]` | 済 | 直前の 1 件を戻す。データが消える場合はフラグが必要 |
 | `pull <dir>` | P5 | 既存 DB から struct のヘッダを出力する |
 | `baseline` | P5 | 最初の migration を実行せず適用済みにする |
 | `drift` | P5 | 実 DB と snapshot の違いを表示する |
@@ -369,13 +390,15 @@ cmake --build build && ctest --test-dir build
 | `ORM_TEST_PG` | PostgreSQL の接続文字列 (key=value 形式) |
 | `ORM_TEST_MYSQL_HOST` / `ORM_TEST_MYSQL_SOCKET` | MySQL / MariaDB の接続先。`_PORT`、`_USER`、`_PASSWORD` も指定できる |
 | `ORM_TEST_REQUIRE_ALL` | 有効な driver の接続先がなければ失敗させる |
+| `ORM_TEST_PG_DML` | DDL の権限がないユーザーの接続文字列。`public` schema の USAGE だけを与える |
+| `ORM_TEST_MYSQL_DML_USER` / `_PASSWORD` | `orm_test` の SELECT、INSERT、UPDATE、DELETE だけを持つユーザー。接続先は `ORM_TEST_MYSQL_HOST` などと同じ |
 | `ORM_TEST_TLS` | 信頼できない証明書の拒否テストを実行する (サーバー側の TLS が必要)。MySQL は TCP で接続し、`ORM_TEST_MYSQL_TLS_USER` / `_PASSWORD` で別ユーザーにできる |
 | `ORM_TEST_PG_CA` / `ORM_TEST_MYSQL_CA` | サーバー証明書を署名した CA。指定すると、この CA での成功とホスト名の不一致の拒否も確認する。証明書は `tests/tls/gen_certs.sh` で作れる |
 | `ORM_TEST_PG_WRONG_HOST` / `ORM_TEST_MYSQL_WRONG_HOST` | 同じサーバーに届くが、証明書にない名前 (CA を指定した場合は必須) |
 
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 18 件、うち doctest 67 ケース)。phase 3 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。
+2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 21 件、うち doctest 91 ケース)。phase 3 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan と macOS) でも通っている。phase 4 は CI (本物の MySQL 8.4 と Linux) では未確認である。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -396,7 +419,10 @@ cmake --build build && ctest --test-dir build
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
-| テスト戦略の T-1〜T-15 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
+| テスト戦略の T-1〜T-22 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
+| `rollback`、主キーの変更、循環 FK、MySQL の insert の読み直し | 3 DB で成功 (macOS。MySQL は MariaDB) |
+| DDL の分割 (4-1) | 乱数で作った 20000 組の差分の SQL が、分割前と一致 |
+| 乱数で作った 400 組のスキーマ (空のテーブル) の up → down → up | 適用できた組は、3 DB で catalog が一致 |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
 | 本物の MySQL 8.4 サーバー (CI) | 成功 |
@@ -415,7 +441,7 @@ cmake --build build && ctest --test-dir build
 - MySQL / MariaDB は deadlock で transaction 全体を rollback する。transaction 内で例外を握りつぶさない。
 - 対象が MySQL なら、本物の MySQL サーバーでテストを通す。
 - DB を手で変更したずれ (drift) は、phase 5 まで検出できない。
-- MySQL の `insert` は、phase 4 まで DB の DEFAULT 値を返さない。
+- MySQL の DDL は rollback できない。migration は適用前に複製の DB で試し、バックアップを取る。
 - GCC 16 の reflection は新しい機能なので、コンパイラの版を固定する。
 
 ### 対象外
@@ -477,13 +503,13 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-13 | 並行: 直列化失敗と deadlock の retry、行 lock、同時 upsert、`Pool` を多 thread で枯渇させる | 並行 | 3 DB | 2 | 済 |
 | T-14 | 接続をサーバー側で切ると `ConnectionError` になり、`Pool` は壊れた接続を再利用しない | 失敗復旧 | PostgreSQL、MySQL / MariaDB | 2 | 済 |
 | T-15 | relation: SQL の回数が行数に比例しない。子の失敗で親も rollback される | 統合 / 性能 | 3 DB | 3 | 済 |
-| T-16 | 全型・制約・index を持つモデルを apply した後、`generate` が何も作らず、2 回目の `apply` も空 | 差分の冪等性 | 3 DB | 4 | 一部 |
-| T-17 | up → down → up でスキーマが一致し、rename した列と残る列のデータが保たれる | 往復 | 3 DB | 4 | 未 |
-| T-18 | 行がある状態で型変更、NOT NULL 化、主キー変更、テーブル作り直しを行う。適用できない変更は失敗し、元の行が残る | データ保持 | 3 DB | 4 | 一部 |
-| T-19 | 途中で失敗する `up.sql`: SQLite と PostgreSQL は全部戻る。MySQL は失敗を記録して以降を止める。lock は解放される | 失敗復旧 | 3 DB | 4 | 未 |
-| T-20 | 2 接続が同時に `apply` しても、各 migration は 1 回だけ実行される | 並行 | 3 DB | 4 | 未 |
-| T-21 | 旧版で作った `migrations/` を fixture として commit し、現行版で `apply` と `generate` ができる | 互換性 | 3 DB | 4 | 一部 |
-| T-22 | DML 権限だけのユーザーで CRUD は成功し、`apply` は失敗して何も残らない | 最小権限 | PostgreSQL、MySQL / MariaDB | 4 | 未 |
+| T-16 | 全型・制約・index を持つモデルを apply した後、`generate` が何も作らず、2 回目の `apply` も空 | 差分の冪等性 | 3 DB | 4 | 済 |
+| T-17 | up → down → up でスキーマが一致し、rename した列と残る列のデータが保たれる | 往復 | 3 DB | 4 | 済 |
+| T-18 | 行がある状態で型変更、NOT NULL 化、主キー変更、テーブル作り直しを行う。適用できない変更は失敗し、元の行が残る | データ保持 | 3 DB | 4 | 済 |
+| T-19 | 途中で失敗する `up.sql`: SQLite と PostgreSQL は全部戻る。MySQL は失敗を記録して以降を止める。lock は解放される | 失敗復旧 | 3 DB | 4 | 済 |
+| T-20 | 2 接続が同時に `apply` しても、各 migration は 1 回だけ実行される | 並行 | 3 DB | 4 | 済 |
+| T-21 | 旧版で作った `migrations/` を fixture として commit し、現行版で `apply` と `generate` ができる | 互換性 | 3 DB | 4 | 済 |
+| T-22 | DML 権限だけのユーザーで CRUD は成功し、`apply` は失敗して何も残らない | 最小権限 | PostgreSQL、MySQL / MariaDB | 4 | 済 |
 | T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 未 |
 | T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 未 |
 | T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 未 |
@@ -495,7 +521,7 @@ ASan / UBSan の CI は導入済みで、追加するテストもその下で実
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜3 は実装済みで、CI で確認した。phase 4 以降は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜4 は実装済みで、phase 0〜3 は CI で確認した。phase 5 以降は未着手である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -503,7 +529,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | 1 (済) | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
 | 2 (済) | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
 | 3 (済) | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルと `IN` | 2 | 失敗時に親子がまとめて rollback される |
-| 4 | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
+| 4 (済) | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
 | 5 | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
 | 6 | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
 | 7 | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用でき、Windows の可否が確定する |
@@ -560,11 +586,11 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 4-1 | DDL を `DdlDialect` に分割 | `migrate/`、`drv/*/ddl` | 生成 SQL が分割前と同じ |
-| 4-2 | `down.sql` と `rollback` | `diff`、`runner`、`cli` | rename を含む up → down → up でデータが残る |
-| 4-3 | 主キー変更 | `diff`、制約名の記録 | 3 DB で変更できる |
-| 4-4 | 循環 FK | `diff` の並び替え | 相互参照の 2 テーブルを作れる |
-| 4-5 | MySQL の挿入後読み直し | `Db::insert` | DEFAULT 値が返る |
+| 4-1 (済) | DDL を `DdlDialect` に分割 | `migrate/`、`drv/*/ddl` | 生成 SQL が分割前と同じ |
+| 4-2 (済) | `down.sql` と `rollback` | `diff`、`runner`、`cli` | rename を含む up → down → up でデータが残る |
+| 4-3 (済) | 主キー変更 | `diff`、`drv/*/ddl` | 3 DB で変更できる |
+| 4-4 (済) | 循環 FK | `diff` の並び替え、`references(型, 列名)` | 相互参照の 2 テーブルを作れる |
+| 4-5 (済) | MySQL の挿入後読み直し | `Db::insert` | DEFAULT 値が返る |
 
 #### phase 5: introspection と seed
 
@@ -631,11 +657,11 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | `orm` | `Db` | CRUD、relation、transaction | 済 | `orm::Db db(orm::sqlite(path));` | `Driver` を 1 つ所有 |
 | `orm` | `Pool` (`Return`, `Handle`) | 接続プール | 済 | `pool.acquire()` | `unique_ptr` の deleter で返却 |
 | `orm` | `Executor`, `AsyncDb`, `Task<R>` | async | P6 | `co_await adb.run(fn)` | job queue と coroutine の再開 |
-| `orm::migrate` | `Plan` | 生成 SQL と破壊的変更の一覧 | 済 (P4 で追加) | `diff(old, now, dialect)` | up と down の両方向に使う |
-| `orm::migrate` | `DdlDialect` と `SqliteDdl`, `PostgresDdl`, `MysqlDdl` | DDL 生成 | P4 | 直接は使わない | 現行 `detail::Gen` の分岐を分割 |
-| `orm::migrate` | `Migration`, `History`, `Lock` | 適用と履歴 | P4 (`Lock` は現行 `apply()` 内にある) | `apply(db, dir)`、`rollback(db, dir)` | 履歴テーブルと advisory lock |
+| `orm::migrate` | `Plan` | 生成 SQL と破壊的変更の一覧 | 済 | `diff(old, now, dialect)`、`down_diff(...)` | up と down の両方向に使う |
+| `orm::migrate` | `DdlDialect` と `SqliteDdl`, `PostgresDdl`, `MysqlDdl` | DDL 生成 | 済 | 直接は使わない | `ddl_for(dialect)` で選ぶ |
+| `orm::migrate` | `apply`、`rollback`、`Session` | 適用と履歴 | 済 | `apply(db, dir)`、`rollback(db, dir)` | 履歴テーブルと advisory lock |
 | `orm::migrate` | `CliOptions` | CLI の設定 | P5 | `{.dir = "migrations", .seed = fn}` | `cli<Models...>` の引数 |
-| `orm::migrate::detail` | `Index`, `Fk` | 差分計算用 | 済 (P4 で追加) | 直接は使わない | 名前をキーに比較する |
+| `orm::migrate::detail` | `Index`, `Fk` | 差分計算用 | 済 | 直接は使わない | 名前をキーに比較する |
 | `orm::introspect` | `Report` | 読み取れなかった項目と drift | P5 | `introspect::read(db)` の戻り値 | `Schema` と警告の一覧 |
 
 introspection と seed の処理は状態を持たないので、クラスにせず関数にする。
@@ -681,7 +707,8 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   │   ├── migrate/
 │   │   │   ├── diff.hpp         # 差分計算: 済 (4)
 │   │   │   ├── diff.cpp         # 済 (4)
-│   │   │   ├── ddl.hpp          # DdlDialect interface: 分割 (4)
+│   │   │   ├── ddl.hpp          # DdlDialect interface: 済 (4)
+│   │   │   ├── ddl.cpp          # 方言で共通の DDL: 済 (4)
 │   │   │   ├── snapshot.hpp     # 版番号付き snapshot: 済 (4)
 │   │   │   ├── snapshot.cpp     # 済 (4)
 │   │   │   ├── runner.hpp       # generate、apply、lock: 済 (4)
@@ -695,8 +722,8 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │       ├── sqlite/
 │       │   ├── driver.hpp       # SQLite driver: 済
 │       │   ├── driver.cpp       # 済
-│       │   ├── ddl.hpp          # SqliteDdl: 分割 (4)
-│       │   ├── ddl.cpp          # 分割 (4)
+│       │   ├── ddl.hpp          # SqliteDdl: 済 (4)
+│       │   ├── ddl.cpp          # 済 (4)
 │       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │       │   └── introspect.cpp   # 新規 (5)
 │       ├── postgres/
@@ -704,15 +731,15 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │       │   ├── driver.cpp       # 済
 │       │   ├── placeholders.hpp # ? を $n に変換: 済
 │       │   ├── placeholders.cpp # 済
-│       │   ├── ddl.hpp          # PostgresDdl: 分割 (4)
-│       │   ├── ddl.cpp          # 分割 (4)
+│       │   ├── ddl.hpp          # PostgresDdl: 済 (4)
+│       │   ├── ddl.cpp          # 済 (4)
 │       │   ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │       │   └── introspect.cpp   # 新規 (5)
 │       └── mysql/
 │           ├── driver.hpp       # MySQL / MariaDB driver: 済
 │           ├── driver.cpp       # 済
-│           ├── ddl.hpp          # MysqlDdl: 分割 (4)
-│           ├── ddl.cpp          # 分割 (4)
+│           ├── ddl.hpp          # MysqlDdl: 済 (4)
+│           ├── ddl.cpp          # 済 (4)
 │           ├── introspect.hpp   # 実 DB の読み取り: 新規 (5)
 │           └── introspect.cpp   # 新規 (5)
 ├── tests/
@@ -728,6 +755,13 @@ template でない実装は `.cpp` に置き、template と reflection のコー
 │   ├── test_types.cpp           # 型、複合 index とその migration: 済
 │   ├── test_query.cpp           # 済
 │   ├── test_relation.cpp        # 済 (3)
+│   ├── test_catalog.hpp         # migration のテストの共通処理: 済 (4)
+│   ├── test_rollback.cpp        # 済 (4)
+│   ├── test_primary_key.cpp     # 済 (4)
+│   ├── test_circular.cpp        # 済 (4)
+│   ├── test_insert.cpp          # 済 (4)
+│   ├── test_migration_safety.cpp # 済 (4)
+│   ├── fixtures/migrations/     # phase 3 の版が生成した migration: 済 (4)
 │   ├── test_introspect.cpp      # 新規 (5)
 │   ├── test_async.cpp           # 新規 (6)
 │   ├── compile_fail/
