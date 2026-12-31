@@ -67,7 +67,7 @@ inline std::vector<std::string> catalog(orm::Db& db, std::initializer_list<const
 struct Migrations {
   orm::Db& db;
   std::filesystem::path dir;
-  std::initializer_list<const char*> tables;
+  std::vector<const char*> tables;
 
   Migrations(orm::Db& db, const std::string& label, std::initializer_list<const char*> tables) : db(db), dir(temp(label + "_" + std::to_string(int(db.dialect())))), tables(tables) { drop(); }
   ~Migrations() {
