@@ -1,12 +1,10 @@
-// `?` を PostgreSQL の `$n` に置き換える。文字列・識別子・コメント内は触らない。`??` は `?` そのもの。
-#pragma once
+#include "drv/postgres/placeholders.hpp"
+
 #include <cctype>
-#include <string>
-#include <string_view>
 
 namespace orm {
 
-inline std::string to_dollar_placeholders(std::string_view s) {
+std::string to_dollar_placeholders(std::string_view s) {
   std::string out;
   int n = 0;
   std::size_t i = 0;

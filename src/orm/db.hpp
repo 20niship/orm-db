@@ -1,12 +1,10 @@
 // 型付きクエリ、CRUD、relation、transaction、生SQL、接続プール。
 #pragma once
 #include <algorithm>
-#include <condition_variable>
 #include <functional>
 #include <map>
-#include <mutex>
 
-#include "schema.hpp"
+#include "orm/schema.hpp"
 
 namespace orm {
 
@@ -32,16 +30,7 @@ struct Frag {
     parts.insert(parts.end(), f.parts.begin(), f.parts.end());
     return *this;
   }
-  void render(Dialect d, std::string& sql, std::vector<Value>& params) const {
-    for(auto& p : parts) {
-      if(auto* s = std::get_if<std::string>(&p))
-        sql += *s;
-      else if(auto* i = std::get_if<Ident>(&p))
-        sql += quote_ident(d, i->name);
-      else
-        sql += '?', params.push_back(std::get<Value>(p));
-    }
-  }
+  void render(Dialect d, std::string& sql, std::vector<Value>& params) const;
 };
 
 // T のテーブルにだけ使える条件式。別テーブルの列を where に渡すとコンパイルエラー。
@@ -229,16 +218,8 @@ public:
   // SQL 文だけを渡す。bind 値は秘密情報を含みうるので渡さない。
   std::function<void(std::string_view)> log;
 
-  Rows run(std::string_view sql, std::span<const Value> params = {}) {
-    if(log) log(sql);
-    return driver_->exec(sql, params);
-  }
-  Rows run(const Frag& f) {
-    std::string sql;
-    std::vector<Value> params;
-    f.render(dialect(), sql, params);
-    return run(sql, params);
-  }
+  Rows run(std::string_view sql, std::span<const Value> params = {});
+  Rows run(const Frag& f);
 
   // ---- 生SQL ----
   template <class... A> Rows query(Sql sql, const A&... args) { return raw(sql.text(), args...); }
@@ -458,55 +439,6 @@ template <class T> std::int64_t Query<T>::remove() {
   return db_.run(f).affected;
 }
 
-// 固定上限の接続プール。Handle の破棄で返却し、壊れた接続は捨てる。Pool は Handle より長生きさせる。
-class Pool {
-public:
-  using Factory = std::function<std::unique_ptr<Driver>()>;
-  struct Return {
-    Pool* pool;
-    void operator()(Db* db) const { pool->release(db); }
-  };
-  using Handle = std::unique_ptr<Db, Return>;
-
-  Pool(Factory factory, std::size_t max) : factory_(std::move(factory)), max_(max) {}
-
-  Handle acquire() {
-    std::unique_lock lock(mutex_);
-    ready_.wait(lock, [&] { return !idle_.empty() || open_ < max_; });
-    if(!idle_.empty()) {
-      auto db = std::move(idle_.back());
-      idle_.pop_back();
-      return Handle(db.release(), Return{this});
-    }
-    ++open_;
-    lock.unlock();
-    try {
-      return Handle(new Db(factory_()), Return{this});
-    } catch(...) {
-      lock.lock();
-      --open_;
-      ready_.notify_one();
-      throw;
-    }
-  }
-
-private:
-  void release(Db* raw) {
-    std::unique_ptr<Db> db(raw);
-    std::lock_guard lock(mutex_);
-    if(db->healthy()) {
-      db->log = nullptr;
-      idle_.push_back(std::move(db));
-    } else {
-      --open_;
-    }
-    ready_.notify_one();
-  }
-  Factory factory_;
-  std::size_t max_, open_ = 0;
-  std::vector<std::unique_ptr<Db>> idle_;
-  std::mutex mutex_;
-  std::condition_variable ready_;
-};
-
 } // namespace orm
+
+#include "orm/pool.hpp"

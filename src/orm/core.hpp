@@ -42,9 +42,7 @@ private:
 struct UnsafeSql {
   std::string text;
 };
-inline UnsafeSql unsafe_sql(std::string text) {
-  return {std::move(text)};
-}
+UnsafeSql unsafe_sql(std::string text);
 
 // プレースホルダは全 DB 共通で `?`。1 回の exec で実行できるのは 1 文のみ。
 // Driver はスレッドセーフではない。スレッドごとに 1 接続 (orm::Pool) を使う。
@@ -55,16 +53,6 @@ struct Driver {
   virtual bool ok() const { return true; }
 };
 
-inline std::string quote_ident(Dialect d, std::string_view name) {
-  const char q = d == Dialect::mysql ? '`' : '"';
-  std::string out(1, q);
-  for(char c : name) {
-    if(c == '\0') throw Error("identifier contains NUL");
-    out += c;
-    if(c == q) out += q;
-  }
-  out += q;
-  return out;
-}
+std::string quote_ident(Dialect d, std::string_view name);
 
 } // namespace orm
