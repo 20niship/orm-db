@@ -307,8 +307,12 @@ inline Plan diff(Schema old, const Schema& now, Dialect d) {
 }
 
 // ---- snapshot ----
+// 先頭の "V <版番号>" がない snapshot は版番号を導入する前のもの。形式を変えたら版を上げて旧版も読む。
+inline constexpr int snapshot_version = 1;
+
 inline std::string serialize(const Schema& s) {
   std::ostringstream o;
+  o << "V " << snapshot_version << '\n';
   for(auto& t : s) {
     o << "T " << std::quoted(t.name) << '\n';
     for(auto& c : t.columns)
@@ -321,6 +325,11 @@ inline Schema parse(const std::string& text) {
   std::istringstream in(text);
   Schema s;
   std::string tag;
+  if((in >> std::ws).peek() == 'V') {
+    int version = 0;
+    if(!(in >> tag >> version) || tag != "V" || version < 1) throw Error("broken snapshot");
+    if(version > snapshot_version) throw Error("snapshot was written by a newer version of orm");
+  }
   while(in >> tag) {
     if(tag == "T") {
       s.emplace_back();

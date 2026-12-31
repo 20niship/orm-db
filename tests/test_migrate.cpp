@@ -173,3 +173,17 @@ TEST_CASE("transaction 内の apply() は例外になり子行が残る") {
   std::filesystem::remove_all(dir);
 }
 #endif
+
+TEST_CASE("snapshot は版番号を持ち、版番号のない旧形式も読める") {
+  const std::string legacy = "T \"p\"\nC \"id\" 2 0 1 0 0 0 0 \"\" \"\" \"\" 0\n";
+  const auto schema = orm::migrate::parse(legacy);
+  REQUIRE(schema.size() == 1);
+  CHECK(schema[0].name == "p");
+  CHECK(schema[0].columns.at(0).pk);
+  const auto current = orm::migrate::serialize(schema);
+  CHECK(current == "V 1\n" + legacy);
+  CHECK(orm::migrate::serialize(orm::migrate::parse(current)) == current);
+  CHECK_THROWS_AS(orm::migrate::parse("V 2\n" + legacy), orm::Error);
+  CHECK_THROWS_AS(orm::migrate::parse("V x\n" + legacy), orm::Error);
+  CHECK_THROWS_AS(orm::migrate::parse(legacy + "V 1\n"), orm::Error);
+}
