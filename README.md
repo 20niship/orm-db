@@ -1,10 +1,10 @@
-# C++ ORM 調査と設計: OSS 機能一覧・セキュリティ・使い方
+# orm-db: C++26 reflection を使う ORM
 
-C++26 reflection を使う Prisma 風 ORM の調査・設計・実装計画 (2026-12-31 時点)。
+C++26 reflection を使う Prisma 風の ORM。使い方、API リファレンス、互換性の方針に加えて、既存 OSS の調査 (2026-12-31 時点)、設計、テスト戦略、実装の経緯をまとめる。
 
 ## 既存 OSS の機能一覧
 
-GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1.0 で動くのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK、既存 DB からの struct 生成 (pull)、baseline、drift、seed、async まで。
+GUI (Studio) を除く機能を実装した。0.1.0 で使えるのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK、既存 DB からの struct 生成 (pull)、baseline、drift、seed、async、`find_package(orm)` での利用。
 
 | ツール | 言語 | 確認した版 | 位置づけ | スキーマの書き方 | migration |
 | --- | --- | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 ### 機能ごとの対応
 
-○ は対応、△ は一部、× は未対応、— は未調査。他ツールの欄は一般的な知識を含む概略である。本ライブラリの欄の「済」は現行コードで動くもの、「P3」などは実装予定の phase を示す。予定の API は設計段階で、実装時に変わりうる。
+○ は対応、△ は一部、× は未対応、— は未調査。他ツールの欄は一般的な知識を含む概略である。本ライブラリの欄の「済」は現行コードで動くものを示す。
 
 | 機能 | Prisma | SeaORM | SQLAlchemy | 本ライブラリ | 使い方 (API) | 内部実装 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -198,7 +198,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 ### CMake で DB を切り替える (済)
 
-`orm::orm` を link すると本体と有効にした全 driver が使える。必要な driver だけにする場合は `orm::sqlite`、`orm::postgres`、`orm::mysql` を link する (本体の `orm::core` も付いてくる)。include path は `src/` である。
+`orm::orm` を link すると本体と有効にした全 driver が使える。必要な driver だけにする場合は `orm::sqlite`、`orm::postgres`、`orm::mysql` を link する (本体の `orm::core` も付いてくる)。ソースから使う場合の include path は `src/` である。
 
 | フラグ | 既定 | 使い方 | 内部実装 |
 | --- | --- | --- | --- |
@@ -210,7 +210,7 @@ GUI (Studio) を除く機能をすべて実装する設計である。現行 0.1
 
 ## 使い方
 
-struct を定義し、`generate` と `apply` でテーブルを作ってから、型付き API で操作する。「P3」などのコメントが付いた行は未実装の設計である。
+struct を定義し、`generate` と `apply` でテーブルを作ってから、型付き API で操作する。
 
 ### スキーマ定義
 
@@ -263,6 +263,9 @@ struct UserTag {  // 多対多の中間テーブル
 ### 接続
 
 ```cpp
+#include "drv/postgres/driver.hpp"  // orm::postgres を使う場合
+#include "drv/mysql/driver.hpp"     // orm::mysql を使う場合
+
 orm::Db db(orm::sqlite("app.db"));
 orm::postgres("postgresql://app@db.example.com/app?sslmode=verify-full");
 orm::mysql({.host = "db.example.com", .user = "app", .password = pw,
@@ -277,7 +280,8 @@ auto conn2 = pool.acquire(seconds(3));   // 3 秒で空かなければ例外
 
 ```cpp
 using orm::col;
-User u = db.insert(User{.email = "a@example.com", .name = "alice"});
+// Json の既定値は空文字列で有効な JSON ではないので、指定する。
+User u = db.insert(User{.email = "a@example.com", .name = "alice", .settings = orm::Json{"{}"}});
 
 auto users = db.from<User>()
                  .where(col<^^User::name>.starts_with("a") && col<^^User::id> > 0)
@@ -314,14 +318,14 @@ auto authors = db.from<User>().inner_join<^^Post::author_id>().where(col<^^Post:
 ### relation
 
 ```cpp
-auto authors = db.parents<^^Post::author_id>(posts);    // 済: id -> User
-auto by_user = db.children<^^Post::author_id>(users);   // 済: id -> vector<Post>
+auto authors = db.parents<^^Post::author_id>(posts);    // id -> User
+auto by_user = db.children<^^Post::author_id>(users);   // id -> vector<Post>
 
 auto tags = db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users);  // id -> vector<Tag>
 db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);          // 重複は何もしない
 db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);       // 削除した行数
 auto [saved, saved_posts] = db.create_with<^^Post::author_id>(
-    User{.email = "b@example.com", .name = "bob"},
+    User{.email = "b@example.com", .name = "bob", .settings = orm::Json{"{}"}},
     std::vector{Post{.title = "first"}});
 ```
 
@@ -374,6 +378,7 @@ auto users = orm::sync_wait(load());
 - `Task` は `co_await` か `sync_wait` に渡すまで実行しない。どちらも 1 回だけである。`fn` が参照で捕まえた変数は完了まで生かし、完了を待っている coroutine は破棄しない。
 - `Db&` は `fn` の中だけで使う。`fn` から `Task` や `Query` を返すとコンパイルエラーになる。`Db&` を指すポインタも返さない。
 - `co_await` の後の処理は worker で動く。長く止まる処理は、その間 worker を 1 本使う。
+- 自作の coroutine から `co_await` する場合は、`initial_suspend` で止めてから再開する (`orm::Task` はそうする)。GCC 16 の生成コードは frame の参照数を atomic に扱わないので、`suspend_never` ですぐに始めると data race になる。
 - `sync_wait` は worker で呼ぶと `orm::Error` になる。
 - worker が接続の空きを待つ上限は 30 秒 (`AsyncDb` の第 3 引数) で、超えると `orm::Error` になる。`fn` の中で追加の接続を `pool.acquire()` すると、この上限が効かず止まりうる。
 - 中断せずに終わる `Task` を 1 つの coroutine で大量に (100 万回など) 待つと、最適化なし (`-O0`) では stack を使い切る。
@@ -408,10 +413,35 @@ enum の列挙子の削除や、既存の列に CHECK を付ける変更は、�
 
 ### ビルド
 
+GCC 16.2 以降と CMake 3.30 以降が必要である。
+
 ```sh
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-16 -DCMAKE_C_COMPILER=gcc-16 -DORM_WITH_POSTGRES=ON
 cmake --build build && ctest --test-dir build
 ```
+
+対応するコンパイラは GCC だけで、MSVC と Clang では configure が失敗する。Windows は未検証・対象外。
+
+fuzz テストは固定の seed で 1 parser あたり 20000 回実行する。長く、または別の入力で実行する場合は `ORM_FUZZ_ITERATIONS` と `ORM_FUZZ_SEED` を指定する。
+
+### install して別のプロジェクトから使う
+
+```sh
+cmake --build build && cmake --install build --prefix /opt/orm
+```
+
+```cmake
+find_package(orm 0.1 REQUIRED COMPONENTS sqlite postgres)  # COMPONENTS は省ける
+target_link_libraries(app PRIVATE orm::orm)
+```
+
+利用側は `-DCMAKE_PREFIX_PATH=/opt/orm` を指定し、ライブラリと同じ GCC を使う。
+
+- 使える target と `COMPONENTS` は、install したときに有効だった driver だけである。依存の SQLite3、PostgreSQL、libmariadb か mysqlclient は `find_package(orm)` が探す。場所の指定 (`PostgreSQL_ROOT`、`PKG_CONFIG_PATH` など) は利用側でも必要である。
+- ヘッダは `include/orm-db/` に入り、`#include "orm/db.hpp"` の書き方はソースから使う場合と同じである。
+- `ORM_FETCH_SQLITE=ON` の場合は SQLite も一緒に install する。`ORM_FETCH_MARIADB=ON` の場合は install できない。
+- `ORM_INSTALL` は、このプロジェクトを直接ビルドする場合だけ ON になる。
+- `add_subdirectory` や FetchContent でソースから使うこともできる。
 
 テストの接続先は環境変数で指定する。指定先のテーブルは削除されるので、テスト専用の DB を使う。
 
@@ -426,9 +456,136 @@ cmake --build build && ctest --test-dir build
 | `ORM_TEST_PG_CA` / `ORM_TEST_MYSQL_CA` | サーバー証明書を署名した CA。指定すると、この CA での成功とホスト名の不一致の拒否も確認する。証明書は `tests/tls/gen_certs.sh` で作れる |
 | `ORM_TEST_PG_WRONG_HOST` / `ORM_TEST_MYSQL_WRONG_HOST` | 同じサーバーに届くが、証明書にない名前 (CA を指定した場合は必須) |
 
+## API リファレンス
+
+公開 API はこの節に挙げるものである。`detail` namespace (`orm::detail`、`orm::migrate::detail`、`orm::introspect::detail`) は内部用で、変わりうる。例外は、断りがなければ `orm::Error` かその派生である。
+
+### 値、driver、生SQL (`orm/core.hpp`、`orm/error.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `Value` | `std::variant<std::monostate, int64_t, double, std::string, Blob, Scaled>`。`monostate` は NULL |
+| `Blob`、`Scaled{value, scale}`、`to_string(Scaled)` | byte 列と、固定小数点数 (value / 10^scale) |
+| `Rows{columns, rows, affected, last_id}` | 文の実行結果 |
+| `Dialect` | `sqlite`、`postgres`、`mysql` |
+| `Sql`、`UnsafeSql`、`unsafe_sql(std::string)` | 生SQL。`Sql` はコンパイル時の定数からだけ作れる |
+| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()` |
+| `quote_ident(dialect, name)` | 識別子を引用符で囲む |
+| `Error`、`UniqueViolation`、`ForeignKeyViolation`、`SerializationFailure`、`ConnectionError` | 例外 |
+
+### driver (`drv/<db>/driver.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `sqlite(path)`、`SqliteDriver` | `":memory:"` も指定できる |
+| `postgres(conninfo)`、`PostgresDriver` | libpq の URI か key=value |
+| `mysql(MysqlConfig)`、`MysqlDriver` | `MysqlConfig{host, user, password, database, port, unix_socket, ssl_ca}` |
+| `to_dollar_placeholders(sql)` (`drv/postgres/placeholders.hpp`) | `?` を `$n` に変換する |
+
+### 型 (`orm/types.hpp`、`orm/codec.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `Decimal<P,S>` | `parse`、`from_raw`、`raw`、`str`、`+`、`-`、比較。`precision`、`scale` |
+| `Uuid` | `parse`、`v7`、`str`、`bytes`、比較 |
+| `Json{text}` | JSON の文字列 |
+| `Type` | 列の型の列挙 |
+| `Codec<T>` | 特殊化して `type`、`encode(const T&)`、`decode(const Value&)` を定義する |
+| `to_value(v)`、`from_value<T>(value)` | `std::optional` を含めた変換 |
+| `unwrap_optional<T>`、`type_of_field<T>()` | NULL 可の型の判定と、メンバの型に対応する `Type` |
+
+### スキーマ (`orm/schema.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `primary_key`、`auto_increment`、`unique`、`index` | メンバの annotation |
+| `max_length(n)`、`default_sql(sql)`、`column(name)` | メンバの annotation |
+| `references(^^T::m, on_delete)`、`references(^^T, "column", on_delete)` | 外部キー。`OnDelete` は `no_action`、`cascade`、`set_null`、`restrict_` |
+| `renamed_from(name)` | メンバと struct の rename |
+| `table(name)`、`composite_index("a,b")`、`composite_unique("a,b")` | struct の annotation |
+| `table_of<T>()`、`schema_of<T...>()` | 実行時の `Table`、`Schema` |
+| `Schema`、`Table`、`Column`、`IndexDef` | 実行時のスキーマ表現。`Table::find(name)` |
+| `Attr`、`find_attr`、`members<T>()`、`table_name<T>`、`table_name_of`、`column_name_of` | reflection の補助 |
+
+### 条件式と集計 (`orm/expr.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `col<^^T::m>` (`Col<M>`) | `==`、`!=`、`<`、`<=`、`>`、`>=`、`in(vector)`、`is_null()`、`like(pattern)`、`contains`、`starts_with`、`ends_with`、`asc()`、`desc()`、`set(value)`、`as<^^Row::m>()` |
+| `Expr<T...>` | 条件式。`&&`、`\|\|`、`!` で組み合わせる |
+| `count()`、`count(col)`、`sum`、`avg`、`min`、`max` | 集計式 (`Agg`)。比較、`asc()`、`desc()`、`as<^^Row::m>()` |
+| `Frag`、`Ident`、`Order`、`Assign`、`As` | 式の内部表現。通常は直接使わない |
+
+### Db (`orm/db.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `Db(std::unique_ptr<Driver>)`、`driver()`、`dialect()` | 接続を 1 つ所有する |
+| `healthy()`、`in_transaction()` | 状態 |
+| `on_query`、`QueryEvent{sql, elapsed, rows, failed}` | 文ごとの hook |
+| `run(sql, params)`、`run(Frag)` | SQL をそのまま実行する (`sql` は実行時の文字列も受けるので、入力を連結しない) |
+| `query(Sql, args...)`、`query(UnsafeSql, args...)`、`query_as<T>(Sql, args...)` | 生SQL。`query_as` は列名でメンバに割り当てる |
+| `from<T>()` | `Query<T>` |
+| `insert(row)`、`insert_many(rows)`、`save(row)`、`upsert(row, conflict)` | 書き込み。`save` は主キーが一致する行を上書きする |
+| `on_conflict<^^T::m...>()` | `.update<^^T::m...>()` か `.do_nothing()` で `Conflict<T>` にする |
+| `parents<Fk>(children)`、`children<Fk>(parents)` | relation の読み込み |
+| `related<A, B>(sources)`、`connect<A, B>(a, b)`、`disconnect<A, B>(a, b)` | 多対多 |
+| `create_with<Fk>(parent, children)` | nested write |
+| `transaction(body)`、`transaction(TxOptions{isolation, retries}, body)` | `Isolation` は `default_`、`read_committed`、`repeatable_read`、`serializable` |
+| `set_statement_timeout(ms)` | 1 文の実行時間の上限 |
+
+### Query (`orm/query.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `where(expr)`、`having(expr)`、`group_by(col...)`、`order_by(order)` | 条件と並び。`order_by` と `where` は複数回呼べる |
+| `inner_join<Fk>()`、`left_join<Fk>()` | join したテーブルを足した `Query` を返す |
+| `limit(n)`、`offset(n)`、`distinct()`、`for_update()`、`all_rows()` | 指定 |
+| `all()`、`first()`、`count()` | 読み込み |
+| `select<Row>(items...)`、`select_column(expr)` | 射影と集計 |
+| `update(col.set(v)...)`、`remove()` | 条件に合う行の更新と削除。戻り値は影響行数 |
+
+### 接続プールと async (`orm/pool.hpp`、`orm/async.hpp`)
+
+| API | 内容 |
+| --- | --- |
+| `Pool(factory, max)`、`acquire()`、`acquire(timeout)` | `Pool::Handle` を破棄すると返却する |
+| `AsyncDb(pool, threads, acquire_timeout)`、`run(fn)` | `fn(Db&)` を worker で実行する `Task` |
+| `Task<T>`、`sync_wait(task)` | `co_await` か `sync_wait` で実行する |
+| `Executor(threads)`、`post(job)`、`on_worker()` | `AsyncDb` が使う worker |
+
+### migration (`orm/migrate.hpp`、namespace `orm::migrate`)
+
+| API | 内容 |
+| --- | --- |
+| `cli<Models...>(argc, argv, dialect, connect, options)` | CLI。第 5 引数は `CliOptions{dir, seed}` かディレクトリ |
+| `generate(dir, name, schema, dialect, allow_destructive)` | migration を作る |
+| `apply(db, dir)`、`rollback(db, dir, allow_data_loss)` | 適用と巻き戻し |
+| `baseline(db, dir, allow_drift)`、`drift(db, dir)` | 既存 DB の取り込みと、`Drift{differences, warnings}` |
+| `diff(old, now, dialect)`、`down_diff(old, now, dialect)` | `Plan{statements, destructive}` を作る |
+| `serialize(schema)`、`parse(text)`、`snapshot_version` | snapshot の形式 |
+| `DdlDialect`、`ddl_for(dialect)` (`orm/migrate/ddl.hpp`) | DB ごとの DDL |
+
+### introspection (`orm/introspect/`、namespace `orm::introspect`)
+
+| API | 内容 |
+| --- | --- |
+| `read(db)` | `Report{schema, warnings, lost, has_history}` |
+| `header(schema, dialect, warnings)` | `pull` が書き出すヘッダ |
+| `compare(expected, actual, dialect)` | 違いの一覧 |
+| `read_sqlite`、`read_postgres`、`read_mysql` (`drv/<db>/introspect.hpp`) | `read` が選んで呼ぶ |
+
+## 互換性の方針
+
+- 版は SemVer の形式である。1.0.0 までは minor の更新でソースの互換性がなくなる変更を入れうる。patch の更新は互換性を保つ。`find_package(orm 0.1)` は同じ minor だけを受け付ける。
+- 静的ライブラリであり、ABI の互換性は保証しない。更新したら利用側も作り直し、ライブラリと利用側は同じ版の GCC でビルドする。
+- 公開 API は「API リファレンス」に挙げるものである。生成する SQL の文字列と例外の文面は、互換性の対象にしない。
+- `migrations/` は新しい版でも使えるようにする。snapshot には版番号があり、新しい版は古い版を読む。古い版は新しい版の snapshot を拒否する。適用済みの `up.sql` は書き換えない (checksum で拒否する)。
+- 対応するのは GCC 16.2 以降と CMake 3.30 以降である。テストする DB は PostgreSQL 18、MySQL 8.4、MariaDB 11.8 (CI の Linux) と、SQLite 3.38 以降である。
+
 ## 検証結果と未対応の機能
 
-2026-12-31 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18.7・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 116 ケース)。phase 6 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通っている。
+2027-01-01 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 125 ケース。ASan + UBSan でも成功)。phase 7 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -460,7 +617,9 @@ cmake --build build && ctest --test-dir build
 | 本物の MySQL 8.4 サーバー (CI) | 成功 |
 | Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan、ThreadSanitizer) | 成功 |
 | macOS の CI | 成功 |
-| Windows | 未検証 |
+| install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | 成功 (macOS と CI。`ORM_FETCH_SQLITE` と CMake 3.30 は macOS のみ) |
+| fuzz (T-27): ASan + UBSan で固定 seed の 20000 回と、別の 4 つの seed で各 30 万回 | 成功 (macOS) |
+| Windows | 未検証・対象外 |
 | 高負荷・長時間運用 | 未検証 |
 
 ### 本番投入の前に
@@ -478,9 +637,10 @@ cmake --build build && ctest --test-dir build
 
 ### 対象外
 
-次は phase 0〜7 の範囲に含めない。
+次は対象にしない。
 
 - GUI (Studio)
+- Windows (未検証)
 - self join、サブクエリ、UNION、window 関数 (生SQL で書く)
 - 複合 FK、19 桁以上の Decimal
 - read replica への振り分け、async の cancel、DB の非同期プロトコル
@@ -516,7 +676,7 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 
 ### 実装するテスト
 
-状態は「済」(現行テストで確認)、「一部」、「未」の 3 つ。3 DB は SQLite、PostgreSQL、MySQL / MariaDB。phase 0、1 の機能を対象にする未実装テストは、作業中の phase 2 で追加する。
+状態は「済」(現行テストで確認)、「一部」、「未」の 3 つ。3 DB は SQLite、PostgreSQL、MySQL / MariaDB。
 
 | ID | 内容 | 観点 | 対象 DB | phase | 状態 |
 | --- | --- | --- | --- | --- | --- |
@@ -524,7 +684,7 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-2 | injection 文字列を insert、where、`IN`、update、upsert、生SQL の bind で往復し、値が一致してテーブルが残る | SQL injection | 3 DB | 2 | 済 |
 | T-3 | `contains` / `starts_with` / `ends_with` に `%` `_` `!` `\\` を含む値を渡し、字面どおりの行だけが返る | LIKE の wildcard | 3 DB | 2 | 済 |
 | T-4 | TEXT の NUL と不正 UTF-8 は、DB ごとに例外か完全な往復かを固定し、黙って切り詰めない。Blob は全 256 値が往復する | 不正入力 | 3 DB | 2 | 済 |
-| T-5 | `?`→`$n` 変換の表テスト: 引用符の中、入れ子の block comment、数字を含む dollar quote、`E''`、未終端。現行は入れ子 comment と数字入り tag が未対応なので修正も行う | unit / 回帰 | PostgreSQL (接続不要) | 2 | 済 |
+| T-5 | `?`→`$n` 変換の表テスト: 引用符の中、入れ子の block comment、数字を含む dollar quote、`E''`、未終端 | unit / 回帰 | PostgreSQL (接続不要) | 2 | 済 |
 | T-6 | 生SQL の複文は例外になり、2 文目は実行されない | stacked query | 3 DB | 2 | 済 |
 | T-7 | 例外文と `on_query` に bind 値と接続パスワードが含まれない。MySQL の重複キーエラーは値を含むため、除去するか仕様として固定する | 秘密の漏れ | 3 DB | 2 | 済 |
 | T-8 | TLS: 誤った CA の拒否 (済) に加え、ホスト名不一致の拒否と、正しい CA での成功 | TLS | PostgreSQL、MySQL / MariaDB | 2 | 済 |
@@ -546,29 +706,29 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 済 |
 | T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 済 |
 | T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 済 |
-| T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse、`Uuid` / `Decimal` / 日時の parse に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 未 |
-| T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 未 |
+| T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse (差分と `pull` の出力まで)、`Uuid` / `Decimal` / 日時の parse、introspection の SQL の分解に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 済 |
+| T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 済 |
 
-ASan / UBSan の CI は導入済みで、追加するテストもその下で実行する。GCC 16 は `-fsanitize=fuzzer` (libFuzzer) を受け付けないことを、GCC 16 の手元の環境で確認した。`-fsanitize-coverage=trace-pc` は使えるが、駆動部を自作する必要があるため、T-27 は coverage を使わない単純な変異にする。
+CI の ASan / UBSan の job は、全テストをその下で実行する。GCC 16 は `-fsanitize=fuzzer` (libFuzzer) を受け付けないことを、GCC 16 の手元の環境で確認した。`-fsanitize-coverage=trace-pc` は使えるが、駆動部を自作する必要があるため、T-27 は coverage を使わない単純な変異にした (`tests/fuzz/`)。見つけた不具合は、壊れた snapshot を読んだ差分の計算の範囲外の読み取りと、数値の列の `.0` の DEFAULT が空になることで、どちらも直した。
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の終わりに 3 DB のテストを通し、機能表の状態を「済」に更新する。phase 0〜6 は実装して CI で確認した。phase 7 は未着手である。
+GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 は CI で確認した。Windows は未検証・対象外である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
-| 0 | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る |
+| 0 (済) | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る |
 | 1 (済) | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
 | 2 (済) | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
 | 3 (済) | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルと `IN` | 2 | 失敗時に親子がまとめて rollback される |
 | 4 (済) | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
 | 5 (済) | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
-| 6 | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
-| 7 | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用でき、Windows の可否が確定する |
+| 6 (済) | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
+| 7 (済) | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用できる。Windows は未検証・対象外 |
 
 ### phase ごとの作業
 
-1 つの ID を 1 つの pull request にする。各 PR は CI (clang-format、Linux、macOS のテスト) を通し、機能表の状態を更新する。テストは doctest (FetchContent、v2.5.3) で書く。
+1 つの ID を 1 つの作業の単位にした。各 pull request は CI (clang-format、Linux、macOS のテスト) を通し、機能表の状態を更新する。テストは doctest (FetchContent、v2.5.3) で書く。
 
 #### phase 0: 不具合修正と検証基盤
 
@@ -637,18 +797,18 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 6-1 | worker と job queue | `async.cpp` | 終了時に未完了 job を待つ |
-| 6-2 | `Task` と `sync_wait` | `async.hpp` | 例外が呼び出し側に届く |
-| 6-3 | 並行テスト | CI に TSan job | pool 枯渇時も data race がない |
+| 6-1 (済) | worker と job queue | `async.cpp` | 終了時に未完了 job を待つ |
+| 6-2 (済) | `Task` と `sync_wait` | `async.hpp` | 例外が呼び出し側に届く |
+| 6-3 (済) | 並行テスト | CI に TSan job | pool 枯渇時も data race がない |
 
 #### phase 7: リリース準備
 
 | ID | 作業 | 主な変更 | テスト・完了条件 |
 | --- | --- | --- | --- |
-| 7-1 | install / export | `cmake/ormConfig.cmake.in` | 別プロジェクトから `find_package(orm)` |
-| 7-2 | fuzz と長時間試験 | `tests/fuzz/` | snapshot と `?` 変換がクラッシュしない |
-| 7-3 | API リファレンスと互換性の方針 | `README.md` | 公開 API が全部載る |
-| 7-4 | Windows (MinGW) | CI | 可否を確定して記録する |
+| 7-1 (済) | install / export | `cmake/ormConfig.cmake.in` | 別プロジェクトから `find_package(orm)` |
+| 7-2 (済) | fuzz と長時間試験 | `tests/fuzz/` | snapshot と `?` 変換がクラッシュしない。長時間は回数を増やして実行する (DB の長時間の負荷試験はしていない) |
+| 7-3 (済) | API リファレンスと互換性の方針 | `README.md` | 公開 API が全部載る |
+| 7-4 (対象外) | Windows | なし | 未検証・対象外 |
 
 #### リスク
 
@@ -656,13 +816,13 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 | --- | --- |
 | GCC 16 の reflection の不具合 | CI で版を固定し、回避策にコメントを残す |
 | CI の `ubuntu:26.10` は非 LTS | サポート終了前に GCC 16.2 以降を持つ次の版へ移す |
-| MySQL と MariaDB の差 | 0-7 で両方を CI に入れる |
+| MySQL と MariaDB の差 | CI で両方をテストする |
 | snapshot の互換性 | 版番号を持たせ、旧版の読み込みテストを残す |
 | clang-format と reflection 構文 | 版を 23.1.8 に固定する。annotation は `[[ = x ]]` と整形される |
 
-## 最終的なクラス一覧
+## クラス一覧
 
-抽象 interface は `Driver` と DDL 生成の 2 つに絞る。状態の「済」は現行コードにあるもの、数字は追加や変更をする phase を示す。
+抽象 interface は `Driver` と DDL 生成の 2 つに絞る。状態の「済」は現行コードにあるものを示す。
 
 | namespace | クラス / 型 | 役割 | 状態 | 使い方 | 内部実装 |
 | --- | --- | --- | --- | --- | --- |
@@ -698,111 +858,116 @@ GUI を除く全機能を phase 0 から 7 の順に実装する。各 phase の
 
 introspection と seed の処理は状態を持たないので、クラスにせず関数にする。
 
-## 最終的なファイル一覧
+## ファイル一覧
 
-ライブラリのコードはすべて `src/` に置き、`.hpp` と `.cpp` を同じ階層に並べる。DB の client library に依存しない本体は `src/orm/`、DB ごとの実装 (driver、DDL 生成、introspection) は `src/drv/` に分ける。include path は `src/` で、本体は今と同じ `#include "orm/db.hpp"`、driver は `#include "drv/sqlite/driver.hpp"` になる。
+ライブラリのコードはすべて `src/` に置き、`.hpp` と `.cpp` を同じ階層に並べる。DB の client library に依存しない本体は `src/orm/`、DB ごとの実装 (driver、DDL 生成、introspection) は `src/drv/` に分ける。include path は `src/` (install 後は `include/orm-db/`) で、本体は `#include "orm/db.hpp"`、driver は `#include "drv/sqlite/driver.hpp"` になる。
 
 template でない実装は `.cpp` に置き、template と reflection のコードは `.hpp` に残す。CMake でライブラリをビルドして link する形である。
 
-大きくなる `db.hpp` と `migrate.hpp` は分割し、元の名前は残してまとめ役にする。括弧内の数字は追加や変更をする phase を示す。
+`db.hpp` と `migrate.hpp` は分割し、元の名前はまとめ役にしている。
 
 ```text
 .
-├── CMakeLists.txt               # DB と機能のフラグ: 済 (7)
-├── README.md                    # 説明: 済 (7)
-├── .clang-format                # 整形ルール: 済
-├── LICENSE                      # ライセンス: 済 (7)
+├── CMakeLists.txt               # DB と機能のフラグ、install / export
+├── README.md                    # 説明
+├── .clang-format                # 整形ルール
+├── LICENSE                      # ライセンス
 ├── .github/
 │   └── workflows/
-│       └── ci.yml               # CI: 済 (6)
+│       └── ci.yml               # CI
 ├── cmake/
-│   └── ormConfig.cmake.in       # install / export: 新規 (7)
+│   └── ormConfig.cmake.in       # find_package(orm) の設定
 ├── src/
 │   ├── orm/                     # 特定の DB に依存しない本体
-│   │   ├── core.hpp             # 値、Driver、生SQL: 済
-│   │   ├── core.cpp             # core.hpp から分離: 済 (0)
-│   │   ├── error.hpp            # エラー分類: 済
-│   │   ├── schema.hpp           # annotation と reflection: 済
-│   │   ├── codec.hpp            # 型変換、chrono、enum: 済
-│   │   ├── codec.cpp            # 日時の文字列変換: 済
-│   │   ├── types.hpp            # Decimal, Uuid, Json: 済
-│   │   ├── types.cpp            # 済
-│   │   ├── expr.hpp             # 条件式、集計、SQL 断片: 済
-│   │   ├── query.hpp            # Query (join、射影): 済
-│   │   ├── db.hpp               # Db と上記の include: 済 (3)
-│   │   ├── db.cpp               # db.hpp から分離: 済
-│   │   ├── pool.hpp             # Pool: 済
-│   │   ├── pool.cpp             # db.hpp から分割: 済
-│   │   ├── async.hpp            # AsyncDb, Task, Executor: 済 (6)
-│   │   ├── async.cpp            # 済 (6)
-│   │   ├── migrate.hpp          # 公開 API と include: 済 (4)
+│   │   ├── core.hpp             # 値、Driver、生SQL
+│   │   ├── core.cpp             # 値と識別子の処理
+│   │   ├── error.hpp            # エラー分類
+│   │   ├── schema.hpp           # annotation と reflection
+│   │   ├── codec.hpp            # 型変換、chrono、enum
+│   │   ├── codec.cpp            # 日時の文字列変換
+│   │   ├── types.hpp            # Decimal, Uuid, Json
+│   │   ├── types.cpp
+│   │   ├── expr.hpp             # 条件式、集計、SQL 断片
+│   │   ├── query.hpp            # Query (join、射影)
+│   │   ├── db.hpp               # Db と上記の include
+│   │   ├── db.cpp               # Db の実装
+│   │   ├── pool.hpp             # Pool
+│   │   ├── pool.cpp             # Pool の実装
+│   │   ├── async.hpp            # AsyncDb, Task, Executor
+│   │   ├── async.cpp
+│   │   ├── migrate.hpp          # 公開 API と include
 │   │   ├── migrate/
-│   │   │   ├── diff.hpp         # 差分計算: 済 (4)
-│   │   │   ├── diff.cpp         # 済 (4)
-│   │   │   ├── ddl.hpp          # DdlDialect interface: 済 (4)
-│   │   │   ├── ddl.cpp          # 方言で共通の DDL: 済 (4)
-│   │   │   ├── snapshot.hpp     # 版番号付き snapshot: 済 (4)
-│   │   │   ├── snapshot.cpp     # 済 (4)
-│   │   │   ├── runner.hpp       # generate、apply、lock: 済 (4)
-│   │   │   ├── runner.cpp       # 済 (4)
-│   │   │   ├── cli.hpp          # CLI command: 済 (4, 5)
-│   │   │   └── cli.cpp          # 済 (4, 5)
+│   │   │   ├── diff.hpp         # 差分計算
+│   │   │   ├── diff.cpp
+│   │   │   ├── ddl.hpp          # DdlDialect interface
+│   │   │   ├── ddl.cpp          # 方言で共通の DDL
+│   │   │   ├── snapshot.hpp     # 版番号付き snapshot
+│   │   │   ├── snapshot.cpp
+│   │   │   ├── runner.hpp       # generate、apply、lock
+│   │   │   ├── runner.cpp
+│   │   │   ├── cli.hpp          # CLI command
+│   │   │   └── cli.cpp
 │   │   └── introspect/
-│   │       ├── catalog.hpp      # 読み取りの共通処理 (tokenizer、DEFAULT の解析): 済 (5)
-│   │       ├── catalog.cpp      # 済 (5)
-│   │       ├── codegen.hpp      # pull の出力と drift の比較: 済 (5)
-│   │       └── codegen.cpp      # 済 (5)
+│   │       ├── catalog.hpp      # 読み取りの共通処理 (tokenizer、DEFAULT の解析)
+│   │       ├── catalog.cpp
+│   │       ├── codegen.hpp      # pull の出力と drift の比較
+│   │       └── codegen.cpp
 │   └── drv/                     # 特定の DB に依存する実装はすべてここ
 │       ├── sqlite/
-│       │   ├── driver.hpp       # SQLite driver: 済
-│       │   ├── driver.cpp       # 済
-│       │   ├── ddl.hpp          # SqliteDdl: 済 (4)
-│       │   ├── ddl.cpp          # 済 (4)
-│       │   ├── introspect.hpp   # 実 DB の読み取り: 済 (5)
-│       │   └── introspect.cpp   # 済 (5)
+│       │   ├── driver.hpp       # SQLite driver
+│       │   ├── driver.cpp
+│       │   ├── ddl.hpp          # SqliteDdl
+│       │   ├── ddl.cpp
+│       │   ├── introspect.hpp   # 実 DB の読み取り
+│       │   └── introspect.cpp
 │       ├── postgres/
-│       │   ├── driver.hpp       # PostgreSQL driver: 済
-│       │   ├── driver.cpp       # 済
-│       │   ├── placeholders.hpp # ? を $n に変換: 済
-│       │   ├── placeholders.cpp # 済
-│       │   ├── ddl.hpp          # PostgresDdl: 済 (4)
-│       │   ├── ddl.cpp          # 済 (4)
-│       │   ├── introspect.hpp   # 実 DB の読み取り: 済 (5)
-│       │   └── introspect.cpp   # 済 (5)
+│       │   ├── driver.hpp       # PostgreSQL driver
+│       │   ├── driver.cpp
+│       │   ├── placeholders.hpp # ? を $n に変換
+│       │   ├── placeholders.cpp
+│       │   ├── ddl.hpp          # PostgresDdl
+│       │   ├── ddl.cpp
+│       │   ├── introspect.hpp   # 実 DB の読み取り
+│       │   └── introspect.cpp
 │       └── mysql/
-│           ├── driver.hpp       # MySQL / MariaDB driver: 済
-│           ├── driver.cpp       # 済
-│           ├── ddl.hpp          # MysqlDdl: 済 (4)
-│           ├── ddl.cpp          # 済 (4)
-│           ├── introspect.hpp   # 実 DB の読み取り: 済 (5)
-│           └── introspect.cpp   # 済 (5)
+│           ├── driver.hpp       # MySQL / MariaDB driver
+│           ├── driver.cpp
+│           ├── ddl.hpp          # MysqlDdl
+│           ├── ddl.cpp
+│           ├── introspect.hpp   # 実 DB の読み取り
+│           └── introspect.cpp
 ├── tests/
-│   ├── main.cpp                 # doctest の main: 済 (0)
-│   ├── test_core.cpp            # ? 変換と quote: 済 (0)
-│   ├── test_models.hpp          # テスト用モデル: 済 (0)
-│   ├── test_util.hpp            # DB 一覧と共通処理: 済 (0)
-│   ├── test_crud.cpp            # CRUD: 済 (0)
-│   ├── test_migrate.cpp         # migration: 済 (0)
-│   ├── test_tls.cpp             # 証明書の拒否: 済 (0)
+│   ├── main.cpp                 # doctest の main
+│   ├── test_core.cpp            # ? 変換と quote
+│   ├── test_models.hpp          # テスト用モデル
+│   ├── test_util.hpp            # DB 一覧と共通処理
+│   ├── test_crud.cpp            # CRUD
+│   ├── test_migrate.cpp         # migration
+│   ├── test_tls.cpp             # 証明書の拒否
 │   ├── tls/
-│   │   └── wrong_ca.pem         # 拒否テスト用の無関係な CA: 済 (0)
-│   ├── test_types.cpp           # 型、複合 index とその migration: 済
-│   ├── test_query.cpp           # 済
-│   ├── test_relation.cpp        # 済 (3)
-│   ├── test_catalog.hpp         # migration のテストの共通処理: 済 (4)
-│   ├── test_rollback.cpp        # 済 (4)
-│   ├── test_primary_key.cpp     # 済 (4)
-│   ├── test_circular.cpp        # 済 (4)
-│   ├── test_insert.cpp          # 済 (4)
-│   ├── test_migration_safety.cpp # 済 (4)
-│   ├── fixtures/migrations/     # phase 3 の版が生成した migration: 済 (4)
-│   ├── test_introspect.cpp      # 済 (5)
-│   ├── test_async.cpp           # 済 (6)
+│   │   └── wrong_ca.pem         # 拒否テスト用の無関係な CA
+│   ├── test_types.cpp           # 型、複合 index とその migration
+│   ├── test_query.cpp
+│   ├── test_relation.cpp
+│   ├── test_catalog.hpp         # migration のテストの共通処理
+│   ├── test_rollback.cpp
+│   ├── test_primary_key.cpp
+│   ├── test_circular.cpp
+│   ├── test_insert.cpp
+│   ├── test_migration_safety.cpp
+│   ├── fixtures/migrations/     # 以前の版が生成した migration
+│   ├── test_introspect.cpp
+│   ├── test_async.cpp
 │   ├── compile_fail/
-│   │   ├── models.hpp           # 共通のモデル: 済 (0)
-│   │   └── *.cpp                # コンパイルエラーの確認: 済 (0)
+│   │   ├── models.hpp           # 共通のモデル
+│   │   └── *.cpp                # コンパイルエラーの確認
+│   ├── test_strategy.cpp        # テスト戦略の T-1〜T-14
+│   ├── test_review.cpp          # レビューで見つけた不具合の回帰
+│   ├── test_fixture_models.hpp  # fixtures の migration のモデル
+│   ├── test_sql_count.cpp       # SQL の数
+│   ├── consumer/                # install したパッケージを使う別プロジェクト
 │   └── fuzz/
-│       └── *.cpp                # parser の fuzz: 新規 (7)
+│       └── test_fuzz.cpp        # parser の fuzz
 └── examples/
-    └── blog.cpp                 # 使用例: 済 (3)
+    └── blog.cpp                 # 使用例
 ```

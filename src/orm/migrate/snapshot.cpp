@@ -47,6 +47,8 @@ Schema parse(const std::string& text) {
         in >> c.precision >> c.scale >> n;
         for(std::string v; n && in >> std::quoted(v); --n) c.values.push_back(v);
       }
+      // 範囲外の値は、後の分岐がどれにも当たらず誤った SQL になる。
+      if(type < 0 || type > int(Type::json) || on_delete < 0 || on_delete > int(OnDelete::restrict_)) throw Error("broken snapshot");
       c.type = Type(type);
       c.on_delete = OnDelete(on_delete);
       s.back().columns.push_back(std::move(c));

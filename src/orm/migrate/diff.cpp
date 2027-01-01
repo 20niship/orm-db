@@ -77,6 +77,19 @@ const Table* find(const Schema& s, std::string_view name) {
   return nullptr;
 }
 
+// 以下の処理は、テーブル名の重複がなく、FK の参照先の列と index の列があることを前提にする。
+// 手で直した snapshot などで崩れていると範囲外を読むので、先に拒否する。
+void validate(const Schema& s) {
+  std::set<std::string> names;
+  for(auto& t : s) {
+    if(!names.insert(t.name).second) throw Error("duplicate table: " + t.name);
+    for(auto& i : t.indexes)
+      if(i.columns.empty()) throw Error("index without columns: " + t.name);
+    for(auto& c : t.columns)
+      if(const Table* ref = find(s, c.ref_table); ref && !c.ref_table.empty() && !ref->find(c.ref_column)) throw Error("unknown referenced column: " + c.ref_table + "." + c.ref_column);
+  }
+}
+
 // 参照される側を先に並べる。循環参照は、どれか 1 つを先に置いて切る。
 std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
   std::vector<const Table*> out;
@@ -102,6 +115,8 @@ std::vector<const Table*> sorted(const std::vector<const Table*>& in) {
 Plan diff(Schema old, const Schema& target, Dialect d) {
   const DdlDialect& g = ddl_for(d);
   Schema now = target;
+  validate(old);
+  validate(now);
   for(auto* schema : {&old, &now})
     for(auto& t : *schema)
       for(auto& i : t.indexes)

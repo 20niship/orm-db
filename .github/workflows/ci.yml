@@ -154,6 +154,15 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      # install したパッケージを別のプロジェクトから使う。driver の有無で find_dependency が変わる。
+      - name: Use the installed package
+        if: matrix.cxxflags == ''
+        run: |
+          export CC=gcc-16 CXX=g++-16
+          sh tests/consumer/run.sh consumer/all -DORM_WITH_POSTGRES=ON -DORM_WITH_MYSQL=ON
+          sh tests/consumer/run.sh consumer/sqlite
+          sh tests/consumer/run.sh consumer/postgres -DORM_WITH_SQLITE=OFF -DORM_WITH_POSTGRES=ON
+          sh tests/consumer/run.sh consumer/mysql -DORM_WITH_SQLITE=OFF -DORM_WITH_MYSQL=ON
 
   macos:
     runs-on: macos-26
@@ -216,3 +225,8 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Use the installed package
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix mariadb-connector-c)/lib/pkgconfig"
+          sh tests/consumer/run.sh consumer/all -DCMAKE_C_COMPILER=gcc-16 -DCMAKE_CXX_COMPILER=g++-16 \
+            -DPostgreSQL_ROOT="$(brew --prefix libpq)" -DORM_WITH_POSTGRES=ON -DORM_WITH_MYSQL=ON
