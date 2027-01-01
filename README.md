@@ -585,7 +585,7 @@ target_link_libraries(app PRIVATE orm::orm)
 
 ## 検証結果と未対応の機能
 
-2027-01-01 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 125 ケース。ASan + UBSan でも成功)。phase 6 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通っている。
+2027-01-01 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 125 ケース。ASan + UBSan でも成功)。phase 7 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通っている。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -617,7 +617,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | 本物の MySQL 8.4 サーバー (CI) | 成功 |
 | Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan、ThreadSanitizer) | 成功 |
 | macOS の CI | 成功 |
-| install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | 成功 (macOS) |
+| install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | 成功 (macOS と CI。`ORM_FETCH_SQLITE` と CMake 3.30 は macOS のみ) |
 | fuzz (T-27): ASan + UBSan で固定 seed の 20000 回と、別の 4 つの seed で各 30 万回 | 成功 (macOS) |
 | Windows | 未検証・対象外 |
 | 高負荷・長時間運用 | 未検証 |
@@ -713,7 +713,7 @@ CI の ASan / UBSan の job は、全テストをその下で実行する。GCC 
 
 ## 実装 phase
 
-GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜6 は CI で確認した。phase 7 は実装して macOS の手元で確認した。CI と Windows の結果は未確認である。
+GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 は CI で確認した。Windows は未検証・対象外である。
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
@@ -724,7 +724,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜6 �
 | 4 (済) | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
 | 5 (済) | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
 | 6 (済) | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
-| 7 | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用できる。Windows は未検証・対象外 |
+| 7 (済) | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用できる。Windows は未検証・対象外 |
 
 ### phase ごとの作業
 
