@@ -581,11 +581,11 @@ target_link_libraries(app PRIVATE orm::orm)
 - 静的ライブラリであり、ABI の互換性は保証しない。更新したら利用側も作り直し、ライブラリと利用側は同じ版の GCC でビルドする。
 - 公開 API は「API リファレンス」に挙げるものである。生成する SQL の文字列と例外の文面は、互換性の対象にしない。
 - `migrations/` は新しい版でも使えるようにする。snapshot には版番号があり、新しい版は古い版を読む。古い版は新しい版の snapshot を拒否する。適用済みの `up.sql` は書き換えない (checksum で拒否する)。
-- 対応するのは GCC 16.2 以降と CMake 3.30 以降である。テストする DB は PostgreSQL 18、MySQL 8.4、MariaDB 11.8 (CI の Linux) と、SQLite 3.38 以降である。
+- 対応するのは GCC 16.2 以降と CMake 3.30 以降である。テストする DB は PostgreSQL 18、MySQL 8.4、MariaDB 11.8 (MySQL 8.4 は Linux の CI job を削除する前の確認) と、SQLite 3.38 以降である。
 
 ## 検証結果と未対応の機能
 
-2027-01-01 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 125 ケース。ASan + UBSan でも成功)。phase 7 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通っている。
+2027-01-01 に macOS (arm64)、GCC 16.2 で、SQLite・PostgreSQL 18・MariaDB 13.1 のテストがすべて通った (CTest 22 件、うち doctest 125 ケース。ASan + UBSan でも成功)。phase 7 までの変更は、CI (Ubuntu 26.10 の MariaDB・MySQL 8.4・ASan / UBSan・ThreadSanitizer と macOS) でも通った。その後 Linux の job は削除し、現在の CI は clang-format と macOS のテストだけである (本物の MySQL、ThreadSanitizer、LeakSanitizer は CI で確認していない)。
 
 | 検証したこと | 結果 |
 | --- | --- |
@@ -606,7 +606,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | `unique` 列を参照する FK (自テーブルを含む) の作成と参照先の rename、失敗した文のある transaction、浮動小数の往復 | 3 DB で成功 (macOS) |
 | 信頼できない CA を指定した接続 | PostgreSQL と MariaDB で失敗する |
 | 正しい CA での接続と、ホスト名が違う場合の拒否 | PostgreSQL と MariaDB で確認 (macOS) |
-| async の例外伝播、破棄時の未完了 job、pool の枯渇、worker からの破棄 | 3 DB と ASan + UBSan で成功 (macOS)。CI の ThreadSanitizer (Linux) でも成功 |
+| async の例外伝播、破棄時の未完了 job、pool の枯渇、worker からの破棄 | 3 DB と ASan + UBSan で成功 (macOS)。ThreadSanitizer (Linux) は job の削除前に成功 |
 | テスト戦略の T-1〜T-25 | 3 DB で成功 (macOS)。状態は「テスト戦略」の表を参照 |
 | `pull` (出力をコンパイルして実行)、`baseline`、`drift`、`seed` の失敗経路 | 3 DB で成功 (macOS。MySQL は MariaDB) |
 | `rollback`、主キーの変更、循環 FK、MySQL の insert の読み直し | 3 DB で成功 (macOS。MySQL は MariaDB) |
@@ -614,8 +614,8 @@ target_link_libraries(app PRIVATE orm::orm)
 | 乱数で作った 400 組のスキーマ (空のテーブル) の up → down → up | 適用できた組は、3 DB で catalog が一致 |
 | ASan + UBSan (macOS。LeakSanitizer は含まない) | 成功 |
 | libmysqlclient 26.10 (サーバーは MariaDB) | 成功 |
-| 本物の MySQL 8.4 サーバー (CI) | 成功 |
-| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan、ThreadSanitizer) | 成功 |
+| 本物の MySQL 8.4 サーバー (Linux の CI job の削除前) | 成功 |
+| Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan、ThreadSanitizer) | 削除前は成功。現在は実行していない |
 | macOS の CI | 成功 |
 | install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | 成功 (macOS と CI。`ORM_FETCH_SQLITE` と CMake 3.30 は macOS のみ) |
 | fuzz (T-27): ASan + UBSan で固定 seed の 20000 回と、別の 4 つの seed で各 30 万回 | 成功 (macOS) |
@@ -705,11 +705,11 @@ fuzz と property test は、調査した範囲では専用の仕組みを確認
 | T-23 | apply → introspect で差分ゼロ。`pull` した struct がコンパイルでき、再び差分ゼロ | introspection 往復 | 3 DB | 5 | 済 |
 | T-24 | 手で列の追加、型変更、index 削除をすると `drift` が全部報告する。変更なしなら空 | drift | 3 DB | 5 | 済 |
 | T-25 | 引用符、改行、comment 記号、C++ の予約語を含む DB の名前から `pull` しても、コードが注入されない | code injection | 3 DB | 5 | 済 |
-| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 済 |
+| T-26 | async の例外伝播、終了時の未完了 job、pool 枯渇を ThreadSanitizer で実行する (Linux。macOS の GCC 16 では link に失敗) | data race | 3 DB | 6 | 済 (TSan は Linux の CI job の削除後は実行していない) |
 | T-27 | 固定 seed の乱数と変異入力を `to_dollar_placeholders`、snapshot の parse (差分と `pull` の出力まで)、`Uuid` / `Decimal` / 日時の parse、introspection の SQL の分解に与え、ASan / UBSan で落ちないことを確認する | fuzz | 接続不要 | 7 | 済 |
 | T-28 | `insert_many` や relation の発行 SQL 数を上限で固定する。実行時間は CI の合否にしない | 性能回帰 | SQLite | 7 | 済 |
 
-CI の ASan / UBSan の job は、全テストをその下で実行する。GCC 16 は `-fsanitize=fuzzer` (libFuzzer) を受け付けないことを、GCC 16 の手元の環境で確認した。`-fsanitize-coverage=trace-pc` は使えるが、駆動部を自作する必要があるため、T-27 は coverage を使わない単純な変異にした (`tests/fuzz/`)。見つけた不具合は、壊れた snapshot を読んだ差分の計算の範囲外の読み取りと、数値の列の `.0` の DEFAULT が空になることで、どちらも直した。
+ASan / UBSan は手元の macOS で実行する (CI の job はない)。GCC 16 は `-fsanitize=fuzzer` (libFuzzer) を受け付けないことを、GCC 16 の手元の環境で確認した。`-fsanitize-coverage=trace-pc` は使えるが、駆動部を自作する必要があるため、T-27 は coverage を使わない単純な変異にした (`tests/fuzz/`)。見つけた不具合は、壊れた snapshot を読んだ差分の計算の範囲外の読み取りと、数値の列の `.0` の DEFAULT が空になることで、どちらも直した。
 
 ## 実装 phase
 
@@ -728,7 +728,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 �
 
 ### phase ごとの作業
 
-1 つの ID を 1 つの作業の単位にした。各 pull request は CI (clang-format、Linux、macOS のテスト) を通し、機能表の状態を更新する。テストは doctest (FetchContent、v2.5.3) で書く。
+1 つの ID を 1 つの作業の単位にした。各 pull request は CI (clang-format、macOS のテスト) を通し、機能表の状態を更新する。テストは doctest (FetchContent、v2.5.3) で書く。
 
 #### phase 0: 不具合修正と検証基盤
 
@@ -815,7 +815,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 �
 | リスク | 対処 |
 | --- | --- |
 | GCC 16 の reflection の不具合 | CI で版を固定し、回避策にコメントを残す |
-| CI の `ubuntu:26.10` は非 LTS | サポート終了前に GCC 16.2 以降を持つ次の版へ移す |
+| Linux は CI で確認していない | Linux の対応が必要になったら job を戻す |
 | MySQL と MariaDB の差 | CI で両方をテストする |
 | snapshot の互換性 | 版番号を持たせ、旧版の読み込みテストを残す |
 | clang-format と reflection 構文 | 版を 23.1.8 に固定する。annotation は `[[ = x ]]` と整形される |
