@@ -194,6 +194,8 @@ std::optional<Default> parse_default(Dialect d, std::string_view sql, bool numer
     if(point && numeric_column) {
       while(out.ends_with('0')) out.pop_back();
       if(out.ends_with('.')) out.pop_back();
+      // ".0" や "-.0" は、数字が残らなくなる。
+      if(out.empty() || out == "-") out = "0";
     }
     return Default{Default::number, out};
   };

@@ -110,7 +110,7 @@ struct Column {
   Type type{};
   bool nullable = false, pk = false, auto_inc = false, unique = false, index = false;
   int max_len = 0;
-  std::string def, ref_table, ref_column, renamed_from;
+  std::string def{}, ref_table{}, ref_column{}, renamed_from{};
   OnDelete on_delete = OnDelete::no_action;
   int precision = 0, scale = 0;      // Decimal
   std::vector<std::string> values{}; // enum の列挙子の名前
