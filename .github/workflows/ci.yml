@@ -230,3 +230,29 @@ jobs:
           export PKG_CONFIG_PATH="$(brew --prefix mariadb-connector-c)/lib/pkgconfig"
           sh tests/consumer/run.sh consumer/all -DCMAKE_C_COMPILER=gcc-16 -DCMAKE_CXX_COMPILER=g++-16 \
             -DPostgreSQL_ROOT="$(brew --prefix libpq)" -DORM_WITH_POSTGRES=ON -DORM_WITH_MYSQL=ON
+
+  # MSYS2 (UCRT64) の GCC 16。DB サーバーは立てないので、テストは SQLite だけで実行し、
+  # PostgreSQL と MySQL の driver はビルドと link を確認する。
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-sqlite3 mingw-w64-ucrt-x86_64-postgresql
+            mingw-w64-ucrt-x86_64-libmariadbclient
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DORM_WITH_POSTGRES=ON -DORM_WITH_MYSQL=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Use the installed package
+        run: sh tests/consumer/run.sh consumer/all -DCMAKE_BUILD_TYPE=Release -DORM_WITH_POSTGRES=ON -DORM_WITH_MYSQL=ON
