@@ -52,10 +52,6 @@ target_include_directories(orm_core PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/orm-db>)
 target_compile_features(orm_core PUBLIC cxx_std_26)
 target_compile_options(orm_core PUBLIC -freflection)
-if(MINGW)
-  # template が多く、PE/COFF の section 数の上限を超える。
-  target_compile_options(orm_core PUBLIC -Wa,-mbig-obj)
-endif()
 target_link_libraries(orm INTERFACE orm_core)
 
 function(orm_driver name)

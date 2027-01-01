@@ -39,14 +39,11 @@ orm::Schema compiled_schema(const std::string& models) {
   const auto dir = test::temp("probe");
   std::filesystem::create_directories(dir);
   std::ofstream(dir / "models.hpp", std::ios::binary) << models;
-  std::ofstream(dir / "main.cpp") << "#include <fstream>\n#include \"models.hpp\"\n#include \"orm/migrate/snapshot.hpp\"\n"
-                                     "int main(int, char** argv) { std::ofstream(argv[1], std::ios::binary) << orm::migrate::serialize(pulled::schema()); }\n";
+  std::ofstream(dir / "main.cpp") << "#include <iostream>\n#include \"models.hpp\"\n#include \"orm/migrate/snapshot.hpp\"\n"
+                                     "int main() { std::cout << orm::migrate::serialize(pulled::schema()); }\n";
   const std::string d = dir.string();
-  std::string command = std::string("\"" ORM_TEST_CXX "\" " ORM_TEST_CXX_FLAGS " -std=c++26 -freflection -Wall -I \"" ORM_TEST_INCLUDE "\" -o \"") + d + "/probe\" \"" + d +
-                        "/main.cpp\" \"" ORM_TEST_CORE_LIB "\" && \"" + d + "/probe\" \"" + d + "/schema\"";
-#ifdef _WIN32
-  command = "\"" + command + "\""; // cmd.exe は、引用符で始まる行の最初と最後の引用符を取り除く。
-#endif
+  const std::string command = std::string("\"" ORM_TEST_CXX "\" " ORM_TEST_CXX_FLAGS " -std=c++26 -freflection -Wall -I \"" ORM_TEST_INCLUDE "\" -o \"") + d + "/probe\" \"" + d +
+                              "/main.cpp\" \"" ORM_TEST_CORE_LIB "\" && \"" + d + "/probe\" > \"" + d + "/schema\"";
   REQUIRE_MESSAGE(std::system(command.c_str()) == 0, models);
   return orm::migrate::parse(slurp(dir / "schema"));
 }

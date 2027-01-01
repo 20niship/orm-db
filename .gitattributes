@@ -1,2 +1,0 @@
-# Windows の checkout でも sh が読めるようにする。
-*.sh text eol=lf

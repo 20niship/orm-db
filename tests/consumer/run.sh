@@ -4,8 +4,11 @@
 # install 先は移動してから使い、ビルドしたディレクトリを参照していないことも確認する。
 set -eu
 source_dir=$(cd "$(dirname "$0")/../.." && pwd)
-work=$1
+# CMAKE_PREFIX_PATH の相対パスは利用側のソースが基準になるので、絶対パスにする。
+mkdir -p "$1"
+work=$(cd "$1" && pwd)
 shift
+rm -rf "$work/lib" "$work/install" "$work/prefix" "$work/app"
 cmake -S "$source_dir" -B "$work/lib" -G Ninja -DORM_BUILD_TESTS=OFF "$@"
 cmake --build "$work/lib"
 cmake --install "$work/lib" --prefix "$work/install"

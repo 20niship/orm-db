@@ -263,6 +263,9 @@ struct UserTag {  // 多対多の中間テーブル
 ### 接続
 
 ```cpp
+#include "drv/postgres/driver.hpp"  // orm::postgres を使う場合
+#include "drv/mysql/driver.hpp"     // orm::mysql を使う場合
+
 orm::Db db(orm::sqlite("app.db"));
 orm::postgres("postgresql://app@db.example.com/app?sslmode=verify-full");
 orm::mysql({.host = "db.example.com", .user = "app", .password = pw,
@@ -277,7 +280,8 @@ auto conn2 = pool.acquire(seconds(3));   // 3 秒で空かなければ例外
 
 ```cpp
 using orm::col;
-User u = db.insert(User{.email = "a@example.com", .name = "alice"});
+// Json の既定値は空文字列で有効な JSON ではないので、指定する。
+User u = db.insert(User{.email = "a@example.com", .name = "alice", .settings = orm::Json{"{}"}});
 
 auto users = db.from<User>()
                  .where(col<^^User::name>.starts_with("a") && col<^^User::id> > 0)
@@ -321,7 +325,7 @@ auto tags = db.related<^^UserTag::user_id, ^^UserTag::tag_id>(users);  // id -> 
 db.connect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);          // 重複は何もしない
 db.disconnect<^^UserTag::user_id, ^^UserTag::tag_id>(user, tag);       // 削除した行数
 auto [saved, saved_posts] = db.create_with<^^Post::author_id>(
-    User{.email = "b@example.com", .name = "bob"},
+    User{.email = "b@example.com", .name = "bob", .settings = orm::Json{"{}"}},
     std::vector{Post{.title = "first"}});
 ```
 
@@ -415,7 +419,7 @@ cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-16 -DCMAKE_C_COMPILER=gcc-16 -DORM_
 cmake --build build && ctest --test-dir build
 ```
 
-Windows は MSYS2 の UCRT64 (MinGW) の GCC 16 を使う。対応するコンパイラは GCC だけで、MSVC と Clang では configure が失敗する。MinGW では `-Wa,-mbig-obj` が必要で、`orm::core` を link すると付く。
+対応するコンパイラは GCC だけで、MSVC と Clang では configure が失敗する。Windows は未検証・対象外。
 
 fuzz テストは固定の seed で 1 parser あたり 20000 回実行する。長く、または別の入力で実行する場合は `ORM_FUZZ_ITERATIONS` と `ORM_FUZZ_SEED` を指定する。
 
@@ -614,7 +618,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | macOS の CI | 成功 |
 | install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | 成功 (macOS) |
 | fuzz (T-27): ASan + UBSan で固定 seed の 20000 回と、別の 4 つの seed で各 30 万回 | 成功 (macOS) |
-| Windows (MSYS2 UCRT64 の GCC 16.2) | CI に job を追加した。結果は未確認 |
+| Windows | 未検証・対象外 |
 | 高負荷・長時間運用 | 未検証 |
 
 ### 本番投入の前に
@@ -635,6 +639,7 @@ target_link_libraries(app PRIVATE orm::orm)
 次は対象にしない。
 
 - GUI (Studio)
+- Windows (未検証)
 - self join、サブクエリ、UNION、window 関数 (生SQL で書く)
 - 複合 FK、19 桁以上の Decimal
 - read replica への振り分け、async の cancel、DB の非同期プロトコル
@@ -718,7 +723,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜6 �
 | 4 (済) | migration 強化 | `rollback` | `down.sql`、主キー変更、循環 FK、DDL class 分割 | 1 | up → down → up でスキーマが一致する |
 | 5 (済) | introspection、drift、seed | `pull`、`baseline`、`drift`、`seed` | catalog の読み取り、C++ の出力 | 4 | pull した struct との差分がゼロになる |
 | 6 (済) | async | `AsyncDb`、`Task`、`sync_wait` | worker thread と coroutine | 2 | 並行テストが ThreadSanitizer で通る (Linux) |
-| 7 | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用でき、Windows の可否が確定する (Windows は CI の結果待ち) |
+| 7 | リリース準備 | `find_package(orm)` | CMake の install / export、fuzz | 0〜6 | 別プロジェクトから利用できる。Windows は未検証・対象外 |
 
 ### phase ごとの作業
 
@@ -802,7 +807,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜6 �
 | 7-1 (済) | install / export | `cmake/ormConfig.cmake.in` | 別プロジェクトから `find_package(orm)` |
 | 7-2 (済) | fuzz と長時間試験 | `tests/fuzz/` | snapshot と `?` 変換がクラッシュしない。長時間は回数を増やして実行する (DB の長時間の負荷試験はしていない) |
 | 7-3 (済) | API リファレンスと互換性の方針 | `README.md` | 公開 API が全部載る |
-| 7-4 | Windows (MinGW) | CI の `windows` job | MSYS2 UCRT64 の GCC 16 で可能と判断して job を追加した。CI の結果で確定する |
+| 7-4 (対象外) | Windows | なし | 未検証・対象外 |
 
 #### リスク
 
