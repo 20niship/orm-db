@@ -28,11 +28,15 @@ void reset(orm::Db& db) {
   db.run("CREATE TABLE " + orm::quote_ident(dialect, "AsyncItem") + " (id " + id + ", name VARCHAR(100) NOT NULL UNIQUE, hits INT NOT NULL)");
 }
 
-// すぐに実行を始め、誰も待たない coroutine。破棄時に未完了の job を残すために使う。
+// 呼んだ式の終わりに実行を始め、誰も待たない coroutine。破棄時に未完了の job を残すために使う。
+// GCC 16 は coroutine を作る側の後処理で frame の参照数を atomic でなく書くので、suspend_never で
+// すぐに始めると、worker で再開した側と data race になる。作り終えてから再開する。
 struct Detached {
+  std::coroutine_handle<> handle;
+  ~Detached() { handle.resume(); }
   struct promise_type {
-    Detached get_return_object() { return {}; }
-    std::suspend_never initial_suspend() noexcept { return {}; }
+    Detached get_return_object() { return {std::coroutine_handle<promise_type>::from_promise(*this)}; }
+    std::suspend_always initial_suspend() noexcept { return {}; }
     std::suspend_never final_suspend() noexcept { return {}; }
     void return_void() {}
     void unhandled_exception() { std::terminate(); }

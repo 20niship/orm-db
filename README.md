@@ -378,6 +378,7 @@ auto users = orm::sync_wait(load());
 - `Task` は `co_await` か `sync_wait` に渡すまで実行しない。どちらも 1 回だけである。`fn` が参照で捕まえた変数は完了まで生かし、完了を待っている coroutine は破棄しない。
 - `Db&` は `fn` の中だけで使う。`fn` から `Task` や `Query` を返すとコンパイルエラーになる。`Db&` を指すポインタも返さない。
 - `co_await` の後の処理は worker で動く。長く止まる処理は、その間 worker を 1 本使う。
+- 自作の coroutine から `co_await` する場合は、`initial_suspend` で止めてから再開する (`orm::Task` はそうする)。GCC 16 の生成コードは frame の参照数を atomic に扱わないので、`suspend_never` ですぐに始めると data race になる。
 - `sync_wait` は worker で呼ぶと `orm::Error` になる。
 - worker が接続の空きを待つ上限は 30 秒 (`AsyncDb` の第 3 引数) で、超えると `orm::Error` になる。`fn` の中で追加の接続を `pool.acquire()` すると、この上限が効かず止まりうる。
 - 中断せずに終わる `Task` を 1 つの coroutine で大量に (100 万回など) 待つと、最適化なし (`-O0`) では stack を使い切る。
