@@ -617,7 +617,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | 本物の MySQL 8.4 サーバー (Linux の CI job の削除前) | 成功 |
 | Ubuntu 26.10 の CI (MariaDB、MySQL 8.4、ASan / UBSan、ThreadSanitizer) | 削除前は成功。現在は実行していない |
 | macOS の CI | 成功 |
-| install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | 成功 (macOS と CI。`ORM_FETCH_SQLITE` と CMake 3.30 は macOS のみ) |
+| install したパッケージを別のプロジェクトから利用 (driver の有無の組合せ、`ORM_FETCH_SQLITE`、CMake 3.30) | CI (macOS) は全 driver の組合せのみ成功。driver を絞った組合せは手元で確認 |
 | fuzz (T-27): ASan + UBSan で固定 seed の 20000 回と、別の 4 つの seed で各 30 万回 | 成功 (macOS) |
 | Windows | 未検証・対象外 |
 | 高負荷・長時間運用 | 未検証 |
@@ -717,7 +717,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 �
 
 | phase | 内容 | 追加される API | 主な内部実装 | 前提 | 完了条件 |
 | --- | --- | --- | --- | --- | --- |
-| 0 (済) | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る |
+| 0 (済) | 不具合修正と検証基盤 | なし | `src/orm/` と src/drv/ への移動、 `.cpp` 分割、`apply()` の transaction 検査、snapshot の版番号 | なし | CI が macOS と Linux で通り、本物の MySQL でも通る (Linux の job は削除前) |
 | 1 (済) | 型、複合 index、列名指定 | `Decimal`、`Uuid`、`Json`、`composite_index`、`composite_unique`、`column` | `Codec<T>`、DDL の型対応 | 0 | 全型が 3 DB で往復し、migration できる |
 | 2 (済) | クエリ拡張、エラー、ログ | `upsert`、`*_join`、`select`、`on_query`、`for_update`、transaction の設定 | `Expr<T...>`、`Agg`、エラーコード変換 | 1 | 同じコードが 3 DB で同じ結果になる |
 | 3 (済) | 多対多と nested write | `related`、`connect`、`disconnect`、`create_with` | 中間テーブルと `IN` | 2 | 失敗時に親子がまとめて rollback される |
@@ -740,7 +740,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 �
 | 0-4 (済) | snapshot に版番号 | `serialize` / `parse` | 版番号のない旧 snapshot を読める |
 | 0-5 (済) | `src/orm/` と `src/drv/` へ移動、`.cpp` 分割 | CMake を `orm`、`orm_sqlite` などの target にする | 既存テストがそのまま通る |
 | 0-6 (済) | compile fail テスト | `tests/compile_fail/` | 別テーブルの列、型違い、実行時文字列 (`std::string` と `const char*`) の 4 件 |
-| 0-7 (済) | CI の拡張 | macOS、本物の MySQL、ASan / UBSan | 全 job が通る |
+| 0-7 (済) | CI の拡張 | macOS、本物の MySQL、ASan / UBSan | 全 job が通る (Linux の job はその後削除) |
 | 0-8 (済) | TLS の拒否テスト | `tests/test_tls.cpp`、driver の接続設定 | 不正な証明書で接続に失敗する |
 
 #### phase 1: 型と制約
@@ -799,7 +799,7 @@ GUI を除く全機能を phase 0 から 7 の順に実装した。phase 0〜7 �
 | --- | --- | --- | --- |
 | 6-1 (済) | worker と job queue | `async.cpp` | 終了時に未完了 job を待つ |
 | 6-2 (済) | `Task` と `sync_wait` | `async.hpp` | 例外が呼び出し側に届く |
-| 6-3 (済) | 並行テスト | CI に TSan job | pool 枯渇時も data race がない |
+| 6-3 (済) | 並行テスト | CI に TSan job (その後削除) | pool 枯渇時も data race がない |
 
 #### phase 7: リリース準備
 
