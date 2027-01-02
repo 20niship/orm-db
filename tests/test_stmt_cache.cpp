@@ -81,7 +81,7 @@ TEST_CASE("prepared statement: rollback の後と、server 側で解放した後
         CHECK(db.query(select, 1).rows.size() == 1);
         db.query("DISCARD ALL");
         CHECK(db.query(select, 1).rows.size() == 1);
-        CHECK(number(db.query("SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'orm\\_s%'").rows[0][0]) == 1);
+        CHECK(number(db.query("select count(*) FROM pg_prepared_statements WHERE name LIKE 'orm\\_s%'").rows[0][0]) == 1);
         // DO の中の解放は command tag に出ないので、26000 を受けてやり直す。
         db.query("DO $$ BEGIN EXECUTE 'DEALLOCATE ALL'; END $$");
         CHECK(db.query(select, 1).rows.size() == 1);
@@ -96,7 +96,7 @@ TEST_CASE("prepared statement: PostgreSQL では引数のある文だけを、�
   if(url.empty()) return;
   orm::Db db(orm::postgres(url));
   setup(db);
-  const auto count = [&] { return number(db.query("SELECT count(*) FROM pg_prepared_statements").rows[0][0]); };
+  const auto count = [&] { return number(db.query("select count(*) FROM pg_prepared_statements").rows[0][0]); };
   db.set_statement_cache(2);
   CHECK(count() == 0);
   for(int i = 0; i < 5; ++i) db.query(orm::unsafe_sql("SELECT n + " + std::to_string(i) + " FROM stmt_cache WHERE id = ?"), 1);
@@ -136,7 +136,7 @@ TEST_CASE("prepared statement: PostgreSQL は捨てた文を transaction の外�
   if(url.empty()) return;
   orm::Db db(orm::postgres(url));
   setup(db);
-  const auto count = [&] { return number(db.query("SELECT count(*) FROM pg_prepared_statements").rows[0][0]); };
+  const auto count = [&] { return number(db.query("select count(*) FROM pg_prepared_statements").rows[0][0]); };
   db.set_statement_cache(1);
   const orm::Sql first = "SELECT n FROM stmt_cache WHERE id = ?", second = "SELECT id FROM stmt_cache WHERE id = ?";
   // 個別の解放を含む transaction で追い出しても、transaction は壊れない。
@@ -235,5 +235,25 @@ TEST_CASE("exec_each: sink の時間は SQLite の statement timeout に含め�
     if(++seen == 1) std::this_thread::sleep_for(std::chrono::milliseconds(300));
   });
   CHECK(seen == 20000);
+}
+#endif
+
+#ifdef ORM_WITH_POSTGRES
+TEST_CASE("PostgreSQL: binary で受け取る値は、text で受け取る値と同じ") {
+  const auto url = test::env("ORM_TEST_PG");
+  if(url.empty()) return;
+  orm::Db db(orm::postgres(url));
+  test::drop_tables(db, {"stmt_cache"});
+  db.query("CREATE TABLE stmt_cache (a int2, b int4, c int8, d float8, e bool, f text, g varchar(10), h char(4), i bytea, j json, k jsonb)");
+  db.query("INSERT INTO stmt_cache VALUES (-32768, -2147483648, -9223372036854775808, 0.1, true, 'あ', 'v', 'x', '\\x00ff10', '{\"a\": 1}', '{\"b\": 2}')");
+  db.query("INSERT INTO stmt_cache VALUES (32767, 2147483647, 9223372036854775807, '-Infinity', false, '', '', '', '', '[]', '[]')");
+  db.query("INSERT INTO stmt_cache DEFAULT VALUES");
+  const orm::Sql select = "SELECT * FROM stmt_cache ORDER BY a";
+  db.set_statement_cache(0);
+  const auto text = db.query(select);
+  db.set_statement_cache(64);
+  const auto binary = db.query(select);
+  REQUIRE(binary.rows.size() == 3);
+  CHECK(binary.rows == text.rows);
 }
 #endif

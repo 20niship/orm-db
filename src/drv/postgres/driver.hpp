@@ -28,6 +28,8 @@ public:
 
 private:
   void flush_discarded();
+  bool binary_result(const std::string& name) const;
+  static Value decode_binary(const char* s, int length, Oid type);
   static Value decode(const PGresult* res, int r, int c);
   // server 側の名前を持つ。破棄した名前は、transaction の外で DEALLOCATE する。
   struct Deallocate {
@@ -35,12 +37,16 @@ private:
     void operator()(std::string* name) const;
   };
   using Stmt = std::unique_ptr<std::string, Deallocate>;
+  struct Prepared {
+    Stmt name;
+    bool binary; // 結果を binary で受け取る
+  };
 
   PGconn* conn_;
   bool forgetting_ = false; // server 側で解放済みなら DEALLOCATE を送らない
   std::uint64_t next_name_ = 0;
   std::vector<std::string> discarded_; // cache_ の破棄で追加するので、cache_ より先に宣言する
-  detail::StmtCache<Stmt> cache_;
+  detail::StmtCache<Prepared> cache_;
 };
 
 std::unique_ptr<Driver> postgres(const std::string& conninfo);

@@ -268,9 +268,9 @@ public:
     for_chunks(keys, [&](const std::vector<K>& chunk) {
       for(auto& p : from<Parent>().where(col<Key>.in(chunk)).all()) {
         if constexpr(unwrap_optional<typename Col<Key>::Field>::nullable)
-          out.emplace(*(p.[:Key:]), p);
+          out.try_emplace(*(p.[:Key:]), std::move(p));
         else
-          out.emplace(p.[:Key:], p);
+          out.try_emplace(p.[:Key:], std::move(p));
       }
     });
     return out;
@@ -294,9 +294,9 @@ public:
       std::vector<typename Col<Fk>::V> values(chunk.begin(), chunk.end());
       for(auto& c : from<Child>().where(col<Fk>.in(values)).all()) {
         if constexpr(unwrap_optional<typename Col<Fk>::Field>::nullable)
-          out[*(c.[:Fk:])].push_back(c);
+          out[*(c.[:Fk:])].push_back(std::move(c));
         else
-          out[c.[:Fk:]].push_back(c);
+          out[c.[:Fk:]].push_back(std::move(c));
       }
     });
     return out;

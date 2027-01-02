@@ -117,18 +117,18 @@ public:
     bool first = true;
     ((list.add(first ? "" : ", ").add(items.ref()), first = false), ...);
     std::vector<Row> out;
-    for(auto& r : db_.run(detail::select_sql(table_name<T>, list, s_, db_.dialect())).rows) {
+    db_.run_each(detail::select_sql(table_name<T>, list, s_, db_.dialect()), [&](std::vector<Value>& r) {
       Row& row = out.emplace_back();
       std::size_t i = 0;
       ((row.[:A::out:] = detail::read_result<typename A::Result>(r.at(i++))), ...);
-    }
+    });
     return out;
   }
   // 1 つの列か集計だけを読む。
   template <class E> std::vector<typename E::Result> select_column(const E& e) {
     static_assert(usable<E>(), "select_column() uses a table that is not joined");
     std::vector<typename E::Result> out;
-    for(auto& r : db_.run(detail::select_sql(table_name<T>, e.ref(), s_, db_.dialect())).rows) out.push_back(detail::read_result<typename E::Result>(r.at(0)));
+    db_.run_each(detail::select_sql(table_name<T>, e.ref(), s_, db_.dialect()), [&](std::vector<Value>& r) { out.push_back(detail::read_result<typename E::Result>(r.at(0))); });
     return out;
   }
   template <class... A> std::int64_t update(const A&... assigns);

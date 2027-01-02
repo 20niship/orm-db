@@ -1,6 +1,8 @@
 #include "drv/postgres/driver.hpp"
 
+#include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 
 #include "drv/postgres/placeholders.hpp"
@@ -88,17 +90,21 @@ Rows PostgresDriver::exec_each(std::string_view sql, std::span<const Value> para
   // PQexecParams と PQprepare は 1 文しか受け付けない (stacked query 不可)。
   using Result = std::unique_ptr<PGresult, decltype(&PQclear)>;
   const int n_params = detail::int_length(params.size());
-  const bool cached = !params.empty() && cache_.accepts(text);
+  // 引数のない SELECT も再利用して、全件の読み出しを binary で受け取る。
+  const bool select = text.starts_with("SELECT ");
+  const bool cached = (!params.empty() || select) && cache_.accepts(text);
   const auto run = [&]() -> Result {
     if(!cached) return {PQexecParams(conn_, text.c_str(), n_params, nullptr, values.data(), lengths.data(), formats.data(), 0), &PQclear};
-    Stmt* st = cache_.find(text);
+    Prepared* st = cache_.find(text);
     if(!st) {
       std::string name = "orm_s" + std::to_string(++next_name_);
       Result prepared(PQprepare(conn_, name.c_str(), text.c_str(), n_params, nullptr), &PQclear);
       if(PQresultStatus(prepared.get()) != PGRES_COMMAND_OK) return prepared;
-      st = cache_.put(text, Stmt(new std::string(std::move(name)), Deallocate{this}));
+      Stmt owned(new std::string(std::move(name)), Deallocate{this});
+      const bool binary = select && binary_result(*owned);
+      st = cache_.put(text, Prepared{std::move(owned), binary});
     }
-    return {PQexecPrepared(conn_, (*st)->c_str(), n_params, values.data(), lengths.data(), formats.data(), 0), &PQclear};
+    return {PQexecPrepared(conn_, st->name->c_str(), n_params, values.data(), lengths.data(), formats.data(), st->binary), &PQclear};
   };
   Result res = run();
   if(cached && PQresultStatus(res.get()) != PGRES_COMMAND_OK && PQresultStatus(res.get()) != PGRES_TUPLES_OK) {
@@ -108,11 +114,11 @@ Rows PostgresDriver::exec_each(std::string_view sql, std::span<const Value> para
       const char* v = PQresultErrorField(res.get(), code);
       return std::string_view(v ? v : "");
     };
-    const Stmt* st = cache_.find(text);
+    const Prepared* st = cache_.find(text);
     const std::string_view state = field(PG_DIAG_SQLSTATE), source = field(PG_DIAG_SOURCE_FUNCTION);
     const bool changed = state == "0A000" && source == "RevalidateCachedQuery";
     // 引用符は message の言語で違うので、名前だけを確かめる。
-    const bool missing = st && state == "26000" && source == "FetchPreparedStatement" && field(PG_DIAG_MESSAGE_PRIMARY).contains(**st);
+    const bool missing = st && state == "26000" && source == "FetchPreparedStatement" && field(PG_DIAG_MESSAGE_PRIMARY).contains(*st->name);
     forgetting_ = missing;
     cache_.erase(text);
     forgetting_ = false;
@@ -165,9 +171,63 @@ void PostgresDriver::flush_discarded() {
   discarded_.clear();
 }
 
+namespace {
+// network byte order (big endian) の値を読む。
+template <class T> T from_network(const char* s) {
+  T v;
+  std::memcpy(&v, s, sizeof v);
+  if constexpr(std::endian::native == std::endian::little) v = std::byteswap(v);
+  return v;
+}
+} // namespace
+
+// decode_binary() が扱える型だけの結果なら true。
+bool PostgresDriver::binary_result(const std::string& name) const {
+  const std::unique_ptr<PGresult, decltype(&PQclear)> res(PQdescribePrepared(conn_, name.c_str()), &PQclear);
+  if(PQresultStatus(res.get()) != PGRES_COMMAND_OK) return false;
+  for(int c = 0; c < PQnfields(res.get()); ++c) {
+    switch(PQftype(res.get(), c)) {
+      case 16:   // bool
+      case 17:   // bytea
+      case 19:   // name
+      case 20:   // int8
+      case 21:   // int2
+      case 23:   // int4
+      case 25:   // text
+      case 114:  // json
+      case 701:  // float8 (float4 は text と値が変わるので含めない)
+      case 1042: // bpchar
+      case 1043: // varchar
+      case 3802: // jsonb
+        break;
+      default: return false;
+    }
+  }
+  return true;
+}
+
+Value PostgresDriver::decode_binary(const char* s, int length, Oid type) {
+  switch(type) {
+    case 16: return std::int64_t{s[0] != 0};
+    case 20: return static_cast<std::int64_t>(from_network<std::uint64_t>(s));
+    case 21: return std::int64_t{static_cast<std::int16_t>(from_network<std::uint16_t>(s))};
+    case 23: return std::int64_t{static_cast<std::int32_t>(from_network<std::uint32_t>(s))};
+    case 701: return std::bit_cast<double>(from_network<std::uint64_t>(s));
+    case 17: {
+      auto* p = reinterpret_cast<const std::byte*>(s);
+      return Blob(p, p + length);
+    }
+    case 3802:
+      if(length < 1 || s[0] != 1) throw Error("postgres: unknown jsonb version");
+      return std::string(s + 1, static_cast<std::size_t>(length - 1));
+    default: return std::string(s, static_cast<std::size_t>(length));
+  }
+}
+
 Value PostgresDriver::decode(const PGresult* res, int r, int c) {
   if(PQgetisnull(res, r, c)) return std::monostate{};
   const char* s = PQgetvalue(res, r, c);
+  if(PQfformat(res, c) == 1) return decode_binary(s, PQgetlength(res, r, c), PQftype(res, c));
   switch(PQftype(res, c)) {
     case 16: return std::int64_t{s[0] == 't'}; // bool
     case 20:
