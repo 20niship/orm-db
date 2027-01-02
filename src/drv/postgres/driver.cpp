@@ -23,6 +23,7 @@ PGconn* open(const std::string& conninfo) {
 
 // 'now' などの literal は prepare した時点の値に固定されるので、再利用しない。
 bool has_time_literal(std::string_view sql) {
+  if(!sql.contains('\'')) return false;
   std::string lower(sql);
   for(char& c : lower)
     if(c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -73,26 +74,31 @@ Rows PostgresDriver::exec_each(std::string_view sql, std::span<const Value> para
   if(sql.find('\0') != std::string_view::npos) throw Error("postgres: SQL cannot contain NUL");
   // bind 値がなくても `??` を `?` にする。
   const std::string text = to_dollar_placeholders(sql);
-  std::vector<std::string> storage(params.size());
+  std::vector<std::string> storage(params.size()); // 数値を文字列にしたもの。文字列と Blob はコピーしない
   std::vector<const char*> values(params.size(), nullptr);
   std::vector<int> lengths(params.size(), 0), formats(params.size(), 0);
   for(std::size_t i = 0; i < params.size(); ++i) {
     const Value& v = params[i];
     if(std::holds_alternative<std::monostate>(v)) continue;
+    if(auto* s = std::get_if<std::string>(&v)) {
+      if(s->find('\0') != std::string::npos) throw Error("postgres: text cannot contain NUL");
+      values[i] = s->c_str();
+      lengths[i] = detail::int_length(s->size());
+      continue;
+    }
+    if(auto* b = std::get_if<Blob>(&v)) {
+      // 空の Blob の data() は nullptr になりうる。そのまま渡すと NULL になる。
+      values[i] = b->empty() ? "" : reinterpret_cast<const char*>(b->data());
+      lengths[i] = detail::int_length(b->size());
+      formats[i] = 1;
+      continue;
+    }
     if(auto* n = std::get_if<std::int64_t>(&v))
       storage[i] = std::to_string(*n);
     else if(auto* x = std::get_if<Scaled>(&v))
       storage[i] = to_string(*x);
-    else if(auto* d = std::get_if<double>(&v))
-      storage[i] = std::format("{}", *d);
-    else if(auto* s = std::get_if<std::string>(&v)) {
-      if(s->find('\0') != std::string::npos) throw Error("postgres: text cannot contain NUL");
-      storage[i] = *s;
-    } else {
-      const Blob& b = std::get<Blob>(v);
-      storage[i].assign(reinterpret_cast<const char*>(b.data()), b.size());
-      formats[i] = 1;
-    }
+    else
+      storage[i] = std::format("{}", std::get<double>(v));
     values[i] = storage[i].c_str();
     lengths[i] = detail::int_length(storage[i].size());
   }

@@ -129,20 +129,24 @@ Rows Db::run(const Frag& f) {
   return run(sql, params);
 }
 
-Frag Db::insert_frag(const char* table, const std::vector<const char*>& cols, const std::vector<Value>& values) const {
-  Frag f;
-  f.add("INSERT INTO ").id(table);
-  if(cols.empty()) {
-    f.add(dialect() == Dialect::mysql ? " () VALUES ()" : " DEFAULT VALUES");
-    return f;
+// 値の数だけ Frag を作ると bulk insert で遅いので、文字列を直接組み立てる。
+std::string Db::insert_sql(const char* table, const std::vector<const char*>& cols, std::size_t rows) const {
+  const Dialect d = dialect();
+  std::string sql = "INSERT INTO " + quote_ident(d, table);
+  if(cols.empty()) return sql + (d == Dialect::mysql ? " () VALUES ()" : " DEFAULT VALUES");
+  std::string row = "(";
+  for(std::size_t i = 0; i < cols.size(); ++i) {
+    sql += (i ? ", " : " (") + quote_ident(d, cols[i]);
+    row += i ? ", ?" : "?";
   }
-  for(std::size_t i = 0; i < cols.size(); ++i) f.add(i ? ", " : " (").id(cols[i]);
-  f.add(") VALUES ");
-  for(std::size_t i = 0; i < values.size(); ++i) {
-    f.add(i % cols.size() ? ", " : i ? "), (" : "(").val(values[i]);
+  row += ')';
+  sql += ") VALUES ";
+  sql.reserve(sql.size() + rows * (row.size() + 2));
+  for(std::size_t i = 0; i < rows; ++i) {
+    if(i) sql += ", ";
+    sql += row;
   }
-  f.add(")");
-  return f;
+  return sql;
 }
 
 std::size_t Db::byte_size(const std::vector<Value>& values) {

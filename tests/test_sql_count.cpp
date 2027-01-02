@@ -34,17 +34,18 @@ TEST_CASE("insert_many と relation の SQL の数") {
     return queries;
   };
 
-  // INSERT は 1 行 1 値 (id は省く) を bind の上限で分ける。他は BEGIN と COMMIT だけ。
-  const std::size_t max = db.driver().max_params();
+  // SQLite は 1 行ずつ、他は 1000 行ずつ INSERT する。他は BEGIN と COMMIT だけ。
+  const bool sqlite = db.dialect() == orm::Dialect::sqlite;
+  const auto statements = [&](std::size_t rows) { return (sqlite ? rows : (rows + 999) / 1000) + 2; };
   CHECK(count([&] { db.insert_many(std::vector<User>{}); }) == 0);
-  CHECK(count([&] { db.insert_many(std::vector<User>(1000, User{0, 1})); }) == 3);
-  CHECK(count([&] { db.insert_many(std::vector<User>(max + 1, User{0, 2})); }) == 4);
+  CHECK(count([&] { db.insert_many(std::vector<User>(1000, User{0, 1})); }) == statements(1000));
+  CHECK(count([&] { db.insert_many(std::vector<User>(1001, User{0, 2})); }) == statements(1001));
 
   const auto users = db.from<User>().where(col<^^User::age> == 1).all();
   REQUIRE(users.size() == 1000);
   std::vector<Post> posts;
   for(const auto& u : users) posts.push_back({0, u.id});
-  CHECK(count([&] { db.insert_many(posts); }) == 3);
+  CHECK(count([&] { db.insert_many(posts); }) == statements(posts.size()));
 
   // 500 件のキーごとに SELECT が 1 つ。
   CHECK(count([&] { db.children<^^Post::author_id>(users); }) == 2);

@@ -27,7 +27,7 @@ GUI (Studio) を除く機能を実装した。0.1.0 で使えるのは型付き�
 | --- | --- | --- | --- | --- | --- | --- |
 | SQLite / PostgreSQL / MySQL | ○ (8 は PostgreSQL が先行) | ○ | ○ | 済 | `orm::sqlite(path)`、`orm::postgres(conninfo)`、`orm::mysql(cfg)` | `Driver` を実装した 3 class。CMake フラグで選ぶ |
 | 型付き CRUD・filter・並び替え・paging | ○ | ○ | ○ | 済 | `db.from<User>().where(col<^^User::id> > 0).limit(10).all()` | reflection で列を列挙し、`Frag` に SQL 断片と bind 値を積む |
-| バッチ insert | ○ | ○ | ○ | 済 | `db.insert_many(rows)` | 複数行 `VALUES`。bind 上限で分割し 1 transaction |
+| バッチ insert | ○ | ○ | ○ | 済 | `db.insert_many(rows)` | SQLite は 1 行ずつ、他は最大 1000 行の複数行 `VALUES`。1 transaction |
 | upsert | ○ | ○ | ○ | 済 | `db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>())` | `ON CONFLICT` / `ON DUPLICATE KEY UPDATE` |
 | join・集計・group by | ○ | ○ | ○ | 済 | `.left_join<^^Post::author_id>().group_by(...).select<Row>(...)` | `Expr` が参照テーブルの型を持ち、未 join はコンパイルエラー |
 | relation の eager load | ○ | ○ | ○ | 済 | `db.parents<^^Post::author_id>(posts)`、`db.children<^^Post::author_id>(users)` | キーを集めて `IN` で 500 件ずつ読む |
@@ -293,7 +293,7 @@ db.from<User>().where(col<^^User::id> == u.id).update(col<^^User::name>.set("bob
 db.save(u);
 db.from<Post>().where(col<^^Post::author_id> == u.id).remove();  // where がないと例外
 
-db.insert_many(rows);                                             // 複数行 VALUES。全体が 1 transaction
+db.insert_many(rows);                                             // まとめて挿入する。全体が 1 transaction
 db.upsert(u, orm::on_conflict<^^User::email>().update<^^User::name>());
 db.upsert(u, orm::on_conflict<^^User::email>().do_nothing());
 ```

@@ -143,10 +143,12 @@ public:
     std::vector<const char*> cols;
     std::vector<Value> values;
     insert_values(row, cols, values);
-    Frag f = insert_frag(table_name<T>, cols, values);
+    std::string sql = insert_sql(table_name<T>, cols, 1);
     if(dialect() != Dialect::mysql) {
-      f.add(" RETURNING ").add(detail::column_list<T>(dialect()));
-      return detail::read_row<T>(run(f).rows.at(0));
+      Frag returning;
+      returning.add(" RETURNING ").add(detail::column_list<T>(dialect()));
+      returning.render(dialect(), sql, values);
+      return detail::read_row<T>(run(sql, values).rows.at(0));
     }
     bool defaulted = false, has_key = false, key_known = true;
     template for(constexpr auto m : members<T>()) {
@@ -159,7 +161,7 @@ public:
       }
     }
     const auto execute = [&] {
-      const Rows r = run(f);
+      const Rows r = run(sql, values);
       template for(constexpr auto m : members<T>()) {
         static constexpr auto c = detail::describe(m);
         if constexpr(c.auto_inc)
@@ -196,12 +198,16 @@ public:
     transaction([&] {
       std::vector<const char*> cols, next_cols;
       std::vector<Value> values, next;
-      std::size_t bytes = 0;
+      std::size_t bytes = 0, count = 0, sql_rows = 0;
+      std::string sql;
+      // 1 文の行数を抑えて、同じ文を再利用する。SQLite は通信がないので小さくてよい。
+      const std::size_t max_rows = dialect() == Dialect::sqlite ? 1 : 1000;
       const auto flush = [&] {
         if(values.empty()) return;
-        run(insert_frag(table_name<T>, cols, values));
+        if(count != sql_rows) sql = insert_sql(table_name<T>, cols, sql_rows = count);
+        run(sql, values);
         values.clear();
-        bytes = 0;
+        bytes = count = 0;
       };
       for(const auto& row : rows) {
         next_cols.clear();
@@ -209,15 +215,21 @@ public:
         insert_values(row, next_cols, next);
         if(next_cols.empty()) { // 全列を省く行は VALUES に並べられない
           flush();
-          run(insert_frag(table_name<T>, next_cols, next));
+          run(insert_sql(table_name<T>, next_cols, 1));
           continue;
         }
         const std::size_t size = byte_size(next);
         // 自動採番や DEFAULT で省く列が変わる行は、別の文にする。
-        if(next_cols != cols || values.size() + next.size() > driver_->max_params() || bytes + size > max_bytes) flush();
-        cols = next_cols;
-        values.insert(values.end(), next.begin(), next.end());
+        if(next_cols != cols) {
+          flush();
+          cols = next_cols;
+          sql_rows = 0;
+        } else if(count == max_rows || values.size() + next.size() > driver_->max_params() || bytes + size > max_bytes) {
+          flush();
+        }
+        values.insert(values.end(), std::make_move_iterator(next.begin()), std::make_move_iterator(next.end()));
         bytes += size;
+        ++count;
       }
       flush();
     });
@@ -229,9 +241,11 @@ public:
     std::vector<Value> values;
     insert_values(row, cols, values);
     if(cols.empty()) throw Error("upsert() needs at least one value");
-    Frag f = insert_frag(table_name<T>, cols, values);
+    std::string sql = insert_sql(table_name<T>, cols, 1);
+    Frag f;
     add_on_conflict(f, table_name<T>, conflict.target, conflict.update);
-    run(f);
+    f.render(dialect(), sql, values);
+    run(sql, values);
   }
 
   // 主キーが一致する行を上書きする。戻り値は影響行数。
@@ -323,9 +337,12 @@ public:
     detail::check_join_table<A, B>();
     static constexpr const char* table = table_name<typename Col<A>::Model>;
     const std::vector<const char*> cols{Col<A>::name, Col<B>::name};
-    Frag f = insert_frag(table, cols, {to_value(a.[:detail::referenced_key<A>():]), to_value(b.[:detail::referenced_key<B>():])});
+    std::string sql = insert_sql(table, cols, 1);
+    std::vector<Value> values{to_value(a.[:detail::referenced_key<A>():]), to_value(b.[:detail::referenced_key<B>():])};
+    Frag f;
     add_on_conflict(f, table, cols, {});
-    run(f);
+    f.render(dialect(), sql, values);
+    run(sql, values);
   }
   // 関連を削除する。戻り値は削除した行数 (関連がなければ 0)。両側の行は残る。
   template <std::meta::info A, std::meta::info B> std::int64_t disconnect(const detail::Referenced<A>& a, const detail::Referenced<B>& b) {
@@ -410,8 +427,8 @@ private:
       }
     }
   }
-  // values は cols.size() 個ごとに 1 行。cols が空なら全列が DEFAULT の 1 行。
-  Frag insert_frag(const char* table, const std::vector<const char*>& cols, const std::vector<Value>& values) const;
+  // rows 行分の INSERT。cols が空なら全列が DEFAULT の 1 行。
+  std::string insert_sql(const char* table, const std::vector<const char*>& cols, std::size_t rows) const;
   static std::size_t byte_size(const std::vector<Value>& values);
   void add_on_conflict(Frag& f, const char* table, const std::vector<const char*>& target, const std::vector<const char*>& update) const;
 
