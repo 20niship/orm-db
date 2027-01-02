@@ -3,7 +3,8 @@
 namespace orm {
 
 SqliteDriver::SqliteDriver(const std::string& path) {
-  if(sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+  // 1 つの接続は同時に 1 スレッドだけが使う (Driver の約束) ので、SQLite の mutex は使わない。
+  if(sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
     const std::string msg = db_ ? sqlite3_errmsg(db_) : "out of memory";
     sqlite3_close(db_);
     throw ConnectionError("sqlite open: " + msg);
@@ -71,22 +72,31 @@ SqliteDriver::Stmt SqliteDriver::prepare(std::string_view sql, unsigned flags) {
 }
 
 Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
+  std::vector<std::vector<Value>> rows;
+  Rows out = exec_each(sql, params, [&](std::vector<Value>& row) { rows.push_back(std::move(row)); });
+  out.rows = std::move(rows);
+  return out;
+}
+
+Rows SqliteDriver::exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   const bool cached = !params.empty() && cache_.accepts(sql);
-  Stmt owned;
-  Stmt* slot = cached ? cache_.find(sql) : nullptr;
-  if(!slot) {
-    owned = prepare(sql, cached ? SQLITE_PREPARE_PERSISTENT : 0);
-    slot = cached ? cache_.put(sql, std::move(owned)) : &owned;
-  }
-  sqlite3_stmt* const raw = slot->get();
-  // 再利用する statement は、read lock と bind した値を残さない。
-  struct Reset {
-    sqlite3_stmt* st;
-    ~Reset() {
-      sqlite3_reset(st);
-      sqlite3_clear_bindings(st);
+  // 再利用する statement は、read lock と bind した値を残さずに戻す。
+  struct Lease {
+    detail::StmtCache<Stmt>& cache;
+    std::string_view sql;
+    bool cached;
+    Stmt st;
+    ~Lease() {
+      if(!st) return;
+      sqlite3_reset(st.get());
+      sqlite3_clear_bindings(st.get());
+      if(cached) cache.give_back(sql, std::move(st));
     }
-  } const reset{raw};
+  } lease{cache_, sql, cached, nullptr};
+  if(cached)
+    if(auto found = cache_.take(sql)) lease.st = std::move(*found);
+  if(!lease.st) lease.st = prepare(sql, cached ? SQLITE_PREPARE_PERSISTENT : 0);
+  sqlite3_stmt* const raw = lease.st.get();
   if(sqlite3_bind_parameter_count(raw) != static_cast<int>(params.size())) throw Error("sqlite: parameter count mismatch");
 
   for(int i = 0; i < detail::int_length(params.size()); ++i) {
@@ -114,8 +124,10 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
   int rc = sqlite3_step(raw);
   const int n = sqlite3_column_count(raw);
   for(int i = 0; i < n; ++i) out.columns.emplace_back(sqlite3_column_name(raw, i));
+  std::vector<Value> row;
   for(; rc == SQLITE_ROW; rc = sqlite3_step(raw)) {
-    auto& row = out.rows.emplace_back();
+    row.clear();
+    row.reserve(static_cast<std::size_t>(n));
     for(int i = 0; i < n; ++i) {
       switch(sqlite3_column_type(raw, i)) {
         case SQLITE_INTEGER: row.emplace_back(std::int64_t{sqlite3_column_int64(raw, i)}); break;
@@ -133,6 +145,15 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
         default: row.emplace_back(std::monostate{});
       }
     }
+    if(timeout_.count() == 0) {
+      sink(row);
+      continue;
+    }
+    // sink の時間は timeout に含めない。sink の中の実行が書き換えた期限も戻す。
+    const auto deadline = deadline_;
+    const auto start = std::chrono::steady_clock::now();
+    sink(row);
+    deadline_ = deadline + (std::chrono::steady_clock::now() - start);
   }
   if(rc != SQLITE_DONE) check(rc);
   out.affected = sqlite3_total_changes64(db_) == before ? 0 : sqlite3_changes64(db_);

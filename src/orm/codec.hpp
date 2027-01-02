@@ -190,6 +190,17 @@ template <class F> Value to_value(const F& v) {
   }
 }
 
+template <class F> F from_value(const Value& v);
+
+// from_value と同じだが、文字列と Blob はコピーせずに v から移動する。
+template <class F> F take_value(Value& v) {
+  using V = typename unwrap_optional<F>::type;
+  if constexpr(std::same_as<V, std::string> || std::same_as<V, Blob>) {
+    if(auto* p = std::get_if<V>(&v)) return F(std::move(*p));
+  }
+  return from_value<F>(v);
+}
+
 template <class F> F from_value(const Value& v) {
   if constexpr(unwrap_optional<F>::nullable) {
     if(std::holds_alternative<std::monostate>(v)) return std::nullopt;

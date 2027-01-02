@@ -177,7 +177,8 @@ private:
 
 template <class T, class... J> std::vector<T> Query<T, J...>::all() {
   std::vector<T> out;
-  for(auto& row : db_.run(detail::select_sql(table_name<T>, detail::column_list<T>(), s_, db_.dialect())).rows) out.push_back(detail::read_row<T>(row));
+  const Frag f = detail::select_sql(table_name<T>, detail::column_list<T>(db_.dialect()), s_, db_.dialect());
+  db_.run_each(f, [&](std::vector<Value>& row) { out.push_back(detail::read_row<T>(row)); });
   return out;
 }
 
@@ -199,7 +200,7 @@ template <class T, class... J> std::int64_t Query<T, J...>::count() {
     s.for_update = false;
     Frag list;
     if(s.distinct)
-      list = detail::column_list<T>();
+      list = detail::column_list<T>(db_.dialect());
     else // SQLite は、group by のない having には集計の select が必要
       list.add(s.group.parts.empty() ? "COUNT(*)" : "1");
     f.add("SELECT COUNT(*) FROM (").add(detail::select_sql(table_name<T>, list, s, db_.dialect())).add(") AS orm_count");

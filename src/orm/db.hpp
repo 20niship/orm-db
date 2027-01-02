@@ -11,7 +11,7 @@
 namespace orm {
 
 namespace detail {
-template <class T> Frag column_list() {
+template <class T> Frag build_column_list() {
   Frag f;
   bool first = true;
   template for(constexpr auto m : members<T>()) {
@@ -21,12 +21,27 @@ template <class T> Frag column_list() {
   }
   return f;
 }
-template <class T> T read_row(const std::vector<Value>& row) {
+// 検索のたびに組み立てないように、方言ごとに 1 回だけ文字列にする。
+template <class T> const Frag& column_list(Dialect d) {
+  static const std::array<Frag, 3> lists = [] {
+    std::array<Frag, 3> out;
+    for(const Dialect each : {Dialect::sqlite, Dialect::postgres, Dialect::mysql}) {
+      std::string sql;
+      std::vector<Value> params;
+      build_column_list<T>().render(each, sql, params);
+      out[static_cast<std::size_t>(each)].add(std::move(sql));
+    }
+    return out;
+  }();
+  return lists[static_cast<std::size_t>(d)];
+}
+// 文字列と Blob は row から移動する。
+template <class T> T read_row(std::vector<Value>& row) {
   T out{};
   std::size_t i = 0;
   template for(constexpr auto m : members<T>()) {
     using F = [:std::meta::type_of(m):];
-    out.[:m:] = from_value<F>(row.at(i++));
+    out.[:m:] = take_value<F>(row.at(i++));
   }
   return out;
 }
@@ -111,6 +126,8 @@ public:
 
   Rows run(std::string_view sql, std::span<const Value> params = {});
   Rows run(const Frag& f);
+  // 行をためずに 1 行ずつ sink に渡す。文は実行済みなので、sink が投げても変更は取り消されない。
+  void run_each(const Frag& f, const RowSink& sink);
 
   // ---- 生SQL ----
   template <class... A> Rows query(Sql sql, const A&... args) { return raw(sql.text(), args...); }
@@ -128,7 +145,7 @@ public:
     insert_values(row, cols, values);
     Frag f = insert_frag(table_name<T>, cols, values);
     if(dialect() != Dialect::mysql) {
-      f.add(" RETURNING ").add(detail::column_list<T>());
+      f.add(" RETURNING ").add(detail::column_list<T>(dialect()));
       return detail::read_row<T>(run(f).rows.at(0));
     }
     bool defaulted = false, has_key = false, key_known = true;
@@ -157,7 +174,7 @@ public:
     transaction([&] {
       execute();
       Frag select;
-      select.add("SELECT ").add(detail::column_list<T>()).add(" FROM ").id(table_name<T>);
+      select.add("SELECT ").add(detail::column_list<T>(dialect())).add(" FROM ").id(table_name<T>);
       const char* separator = " WHERE ";
       template for(constexpr auto m : members<T>()) {
         static constexpr auto c = detail::describe(m);
@@ -373,7 +390,7 @@ public:
 
 private:
   friend class Pool;
-  Rows exec(std::string_view sql, std::span<const Value> params);
+  Rows exec(std::string_view sql, std::span<const Value> params, const RowSink* sink = nullptr);
   std::string savepoint() const { return "orm_sp_" + std::to_string(depth_); }
   void begin(Isolation isolation);
   void commit();

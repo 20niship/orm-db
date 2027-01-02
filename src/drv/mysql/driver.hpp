@@ -36,6 +36,7 @@ public:
   void set_statement_cache(std::size_t capacity) override { cache_.set_capacity(capacity); }
 
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
+  Rows exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) override;
 
 private:
   using Flag = std::remove_pointer_t<decltype(MYSQL_BIND::is_null)>; // my_bool または bool
@@ -45,9 +46,9 @@ private:
 
   static Value decode(const MYSQL_FIELD& f, std::string s);
 
-  Rows plain(std::string_view sql);
+  Rows plain(std::string_view sql, const RowSink& sink);
 
-  Rows prepared(std::string_view sql, std::span<const Value> params);
+  Rows prepared(std::string_view sql, std::span<const Value> params, const RowSink& sink);
 
   using Stmt = std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)>;
 

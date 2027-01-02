@@ -24,6 +24,7 @@ public:
   void set_statement_cache(std::size_t capacity) override { cache_.set_capacity(capacity); }
 
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
+  Rows exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) override;
 
 private:
   struct Finalize {

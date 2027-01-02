@@ -365,6 +365,8 @@ DB が transaction を丸ごと rollback した後 (MySQL の deadlock など) �
 - MySQL / MariaDB の `max_prepared_stmt_count` (既定 16382) はサーバー全体の上限なので、接続数 × 64 が超える場合は減らす。
 - `Pool` では factory の中で設定する (返した接続の設定は次の利用者に引き継がれる)。
 
+`Db` と接続は、同時に 1 スレッドだけが使う。
+
 ### 生SQL
 
 ```cpp
@@ -481,7 +483,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | `Rows{columns, rows, affected, last_id}` | 文の実行結果 |
 | `Dialect` | `sqlite`、`postgres`、`mysql` |
 | `Sql`、`UnsafeSql`、`unsafe_sql(std::string)` | 生SQL。`Sql` はコンパイル時の定数からだけ作れる |
-| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()`、`set_statement_cache(n)` |
+| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()`、`set_statement_cache(n)`、`exec_each(sql, params, sink)` (行をためずに 1 行ずつ渡す) |
 | `quote_ident(dialect, name)` | 識別子を引用符で囲む |
 | `Error`、`UniqueViolation`、`ForeignKeyViolation`、`SerializationFailure`、`ConnectionError` | 例外 |
 

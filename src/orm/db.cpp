@@ -80,8 +80,16 @@ void Db::set_statement_timeout(std::chrono::milliseconds timeout) {
   timeout_ = timeout;
 }
 
-Rows Db::exec(std::string_view sql, std::span<const Value> params) {
-  if(!on_query) return driver_->exec(sql, params);
+void Db::run_each(const Frag& f, const RowSink& sink) {
+  std::string sql;
+  std::vector<Value> params;
+  f.render(dialect(), sql, params);
+  if(depth_ > 0 && !driver_->tx_active()) throw Error("the transaction was already rolled back by the database");
+  exec(sql, params, &sink);
+}
+
+Rows Db::exec(std::string_view sql, std::span<const Value> params, const RowSink* sink) {
+  if(!on_query) return sink ? driver_->exec_each(sql, params, *sink) : driver_->exec(sql, params);
   const auto start = std::chrono::steady_clock::now();
   // hook の例外を外へ出すと、実行済みの文や COMMIT が失敗に見えてしまう。
   const auto report = [&](std::int64_t rows, bool failed) noexcept {
@@ -91,13 +99,26 @@ Rows Db::exec(std::string_view sql, std::span<const Value> params) {
     }
   };
   Rows out;
+  std::int64_t count = 0;
+  bool sink_failed = false; // 文は成功し、行を受け取る側が投げた
   try {
-    out = driver_->exec(sql, params);
+    if(sink)
+      out = driver_->exec_each(sql, params, [&](std::vector<Value>& row) {
+        ++count;
+        try {
+          (*sink)(row);
+        } catch(...) {
+          sink_failed = true;
+          throw;
+        }
+      });
+    else
+      out = driver_->exec(sql, params);
   } catch(...) {
-    report(0, true);
+    report(sink_failed ? count : 0, !sink_failed);
     throw;
   }
-  report(out.columns.empty() ? out.affected : static_cast<std::int64_t>(out.rows.size()), false);
+  report(out.columns.empty() ? out.affected : (sink ? count : static_cast<std::int64_t>(out.rows.size())), false);
   return out;
 }
 
