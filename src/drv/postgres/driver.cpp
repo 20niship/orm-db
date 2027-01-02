@@ -1,5 +1,7 @@
 #include "drv/postgres/driver.hpp"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +19,14 @@ PGconn* open(const std::string& conninfo) {
     if(!parsed) throw ConnectionError("postgres connect: invalid connection string");
   }
   return PQconnectdb(conninfo.c_str());
+}
+
+// 'now' などの literal は prepare した時点の値に固定されるので、再利用しない。
+bool has_time_literal(std::string_view sql) {
+  std::string lower(sql);
+  for(char& c : lower)
+    if(c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return std::ranges::any_of(std::array{"now'", "today'", "tomorrow'", "yesterday'"}, [&](const char* word) { return lower.contains(word); });
 }
 } // namespace
 
@@ -90,9 +100,10 @@ Rows PostgresDriver::exec_each(std::string_view sql, std::span<const Value> para
   // PQexecParams と PQprepare は 1 文しか受け付けない (stacked query 不可)。
   using Result = std::unique_ptr<PGresult, decltype(&PQclear)>;
   const int n_params = detail::int_length(params.size());
-  // 引数のない SELECT も再利用して、全件の読み出しを binary で受け取る。
+  // 引数のない SELECT も再利用して、全件の読み出しを binary で受け取る。transaction の中では、
+  // 列の型が変わった文をやり直せないので再利用しない。
   const bool select = text.starts_with("SELECT ");
-  const bool cached = (!params.empty() || select) && cache_.accepts(text);
+  const bool cached = (!params.empty() || (select && PQtransactionStatus(conn_) == PQTRANS_IDLE)) && cache_.accepts(text) && !has_time_literal(text);
   const auto run = [&]() -> Result {
     if(!cached) return {PQexecParams(conn_, text.c_str(), n_params, nullptr, values.data(), lengths.data(), formats.data(), 0), &PQclear};
     Prepared* st = cache_.find(text);

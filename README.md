@@ -360,6 +360,7 @@ DB が transaction を丸ごと rollback した後 (MySQL の deadlock など) �
 
 - PostgreSQL で PgBouncer の transaction pooling (1.21 より前) を挟むときは無効にする。
 - PostgreSQL は、再利用する `SELECT` の列がすべて整数、`float8`、`bool`、文字列、`bytea`、JSON なら binary で受け取る。
+- PostgreSQL では、引数のない `SELECT` は transaction の外でだけ再利用する。`'now'`、`'today'` などの literal を含む文は再利用しない。
 - PostgreSQL は 5 回目以降の実行で汎用の実行計画を選ぶことがある。値の偏りが大きい列で遅くなる場合は無効にする。
 - schema を変えた後の PostgreSQL では、接続ごとに最初の 1 回がエラーになることがある (次の実行で作り直す)。
 - MariaDB では、列の数が変わった後に結果を返す文は、大文字の `SELECT ` で始まるものだけを再実行する。それ以外は実行した上でエラーになる。

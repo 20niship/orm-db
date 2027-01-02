@@ -257,3 +257,20 @@ TEST_CASE("PostgreSQL: binary で受け取る値は、text で受け取る値と
   CHECK(binary.rows == text.rows);
 }
 #endif
+
+#ifdef ORM_WITH_POSTGRES
+TEST_CASE("PostgreSQL: 列を増やした後の transaction 内の SELECT と、'now' を含む SELECT") {
+  const auto url = test::env("ORM_TEST_PG");
+  if(url.empty()) return;
+  orm::Db db(orm::postgres(url));
+  setup(db);
+  const orm::Sql select = "SELECT * FROM stmt_cache";
+  CHECK(db.query(select).columns.size() == 2);
+  db.query("ALTER TABLE stmt_cache ADD COLUMN extra int");
+  db.transaction([&] { CHECK(db.query(select).columns.size() == 3); });
+  const orm::Sql now = "SELECT 'NOW'::timestamptz::text";
+  const auto first = db.query(now).rows;
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(db.query(now).rows != first);
+}
+#endif
