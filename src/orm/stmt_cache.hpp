@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <list>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +35,23 @@ public:
     index_.emplace(items_.front().first, items_.begin());
     bytes_ += sql.size();
     return &items_.front().second;
+  }
+
+  // 実行中の文は取り出して使う。実行中の再入や追い出しで、使っている statement が壊れないようにする。
+  std::optional<T> take(std::string_view sql) {
+    const auto it = index_.find(sql);
+    if(it == index_.end()) return std::nullopt;
+    std::optional<T> out(std::move(it->second->second));
+    drop(it->second);
+    return out;
+  }
+
+  // 実行が終わった文を戻す。destructor から呼べる。戻せなければ value を破棄する。
+  void give_back(std::string_view sql, T value) noexcept {
+    try {
+      if(accepts(sql) && !index_.contains(sql)) put(sql, std::move(value));
+    } catch(...) {
+    }
   }
 
   void erase(std::string_view sql) {

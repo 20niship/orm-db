@@ -365,6 +365,8 @@ DB が transaction を丸ごと rollback した後 (MySQL の deadlock など) �
 - MySQL / MariaDB の `max_prepared_stmt_count` (既定 16382) はサーバー全体の上限なので、接続数 × 64 が超える場合は減らす。
 - `Pool` では factory の中で設定する (返した接続の設定は次の利用者に引き継がれる)。
 
+`Db` と接続は、同時に 1 スレッドだけが使う。
+
 ### 生SQL
 
 ```cpp

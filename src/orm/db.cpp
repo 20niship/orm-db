@@ -100,16 +100,22 @@ Rows Db::exec(std::string_view sql, std::span<const Value> params, const RowSink
   };
   Rows out;
   std::int64_t count = 0;
+  bool sink_failed = false; // 文は成功し、行を受け取る側が投げた
   try {
     if(sink)
       out = driver_->exec_each(sql, params, [&](std::vector<Value>& row) {
         ++count;
-        (*sink)(row);
+        try {
+          (*sink)(row);
+        } catch(...) {
+          sink_failed = true;
+          throw;
+        }
       });
     else
       out = driver_->exec(sql, params);
   } catch(...) {
-    report(0, true);
+    report(sink_failed ? count : 0, !sink_failed);
     throw;
   }
   report(out.columns.empty() ? out.affected : (sink ? count : static_cast<std::int64_t>(out.rows.size())), false);

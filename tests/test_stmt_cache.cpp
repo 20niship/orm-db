@@ -199,3 +199,41 @@ TEST_CASE("exec_each: 途中の例外の後も接続を使え、on_query は行�
     }
   }
 }
+
+TEST_CASE("exec_each: sink の中で同じ接続を使っても、外側の行は欠けない") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      setup(db);
+      db.query("INSERT INTO stmt_cache VALUES (?, ?)", 2, 20);
+      db.query("INSERT INTO stmt_cache VALUES (?, ?)", 3, 30);
+      const std::string outer = "SELECT n FROM stmt_cache WHERE id > ? ORDER BY id";
+      const std::vector<orm::Value> params{std::int64_t{0}};
+      for(const std::size_t capacity : {std::size_t{64}, std::size_t{1}}) {
+        db.set_statement_cache(capacity);
+        for(int round = 0; round < 2; ++round) {
+          std::vector<std::int64_t> seen;
+          db.driver().exec_each(outer, params, [&](std::vector<orm::Value>& row) {
+            seen.push_back(number(row[0]));
+            CHECK(db.driver().exec(outer, params).rows.size() == 3);
+            CHECK(db.query("SELECT id FROM stmt_cache WHERE n = ?", 10).rows.size() == 1);
+            db.set_statement_cache(capacity);
+          });
+          CHECK(seen == std::vector<std::int64_t>{10, 20, 30});
+        }
+      }
+    }
+  }
+}
+
+#ifdef ORM_WITH_SQLITE
+TEST_CASE("exec_each: sink の時間は SQLite の statement timeout に含めない") {
+  orm::Db db(orm::sqlite(":memory:"));
+  db.set_statement_timeout(std::chrono::milliseconds(200));
+  int seen = 0;
+  db.driver().exec_each("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) SELECT x FROM c", {}, [&](std::vector<orm::Value>&) {
+    if(++seen == 1) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  });
+  CHECK(seen == 20000);
+}
+#endif

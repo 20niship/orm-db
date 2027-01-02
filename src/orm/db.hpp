@@ -126,7 +126,7 @@ public:
 
   Rows run(std::string_view sql, std::span<const Value> params = {});
   Rows run(const Frag& f);
-  // 行をためずに 1 行ずつ sink に渡す。
+  // 行をためずに 1 行ずつ sink に渡す。文は実行済みなので、sink が投げても変更は取り消されない。
   void run_each(const Frag& f, const RowSink& sink);
 
   // ---- 生SQL ----

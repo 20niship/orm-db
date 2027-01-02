@@ -173,31 +173,29 @@ Rows MysqlDriver::plain(std::string_view sql, const RowSink& sink) {
 
 Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   const bool cached = cache_.accepts(sql);
-  Stmt owned(nullptr, &mysql_stmt_close);
-  Stmt* slot = cached ? cache_.find(sql) : nullptr;
-  if(!slot) {
-    owned = Stmt(mysql_stmt_init(conn_), &mysql_stmt_close);
-    if(!owned) fail("out of memory", 0);
-    if(mysql_stmt_prepare(owned.get(), sql.data(), sql.size())) fail(mysql_stmt_error(owned.get()), mysql_stmt_errno(owned.get()));
-    slot = cached ? cache_.put(sql, std::move(owned)) : &owned;
-  }
-  MYSQL_STMT* const st = slot->get();
-  // 次の実行に結果を残さない。失敗した statement は再利用しない。
-  struct Release {
+  // 次の実行に結果を残さずに戻す。失敗した statement は再利用せずに閉じる。
+  struct Lease {
     detail::StmtCache<Stmt>& cache;
     std::string_view sql;
     MYSQL* conn;
-    MYSQL_STMT* st;
+    bool cached;
+    Stmt stmt{nullptr, &mysql_stmt_close};
     bool ok = false;
-    ~Release() {
-      if(!st) return;
+    ~Lease() {
       // CALL の後続の結果は statement を閉じないと読み捨てられないので、再利用しない。
-      if(ok && !mysql_more_results(conn))
-        mysql_stmt_free_result(st);
-      else
-        cache.erase(sql);
+      if(!cached || !ok || mysql_more_results(conn)) return;
+      mysql_stmt_free_result(stmt.get());
+      cache.give_back(sql, std::move(stmt));
     }
-  } release{cache_, sql, conn_, cached ? st : nullptr};
+  } lease{cache_, sql, conn_, cached};
+  if(cached)
+    if(auto found = cache_.take(sql)) lease.stmt = std::move(*found);
+  if(!lease.stmt) {
+    lease.stmt.reset(mysql_stmt_init(conn_));
+    if(!lease.stmt) fail("out of memory", 0);
+    if(mysql_stmt_prepare(lease.stmt.get(), sql.data(), sql.size())) fail(mysql_stmt_error(lease.stmt.get()), mysql_stmt_errno(lease.stmt.get()));
+  }
+  MYSQL_STMT* const st = lease.stmt.get();
   auto check = [&](int rc) {
     if(rc) fail(mysql_stmt_error(st), mysql_stmt_errno(st));
   };
@@ -239,8 +237,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, 
     // Connector は列の数が変わった statement を使い続けられないので、prepare し直す。
     // 文はサーバーで実行済みなので、やり直すのは SELECT だけにする (二重の書き込みを避ける)。
     if(!cached || mysql_stmt_errno(st) != CR_NEW_STMT_METADATA) check(1);
-    release.st = nullptr;
-    cache_.erase(sql);
+    lease.stmt.reset();
     if(sql.starts_with("SELECT ")) return prepared(sql, params, sink);
     throw Error("mysql: the result columns changed; the statement ran but its result was discarded");
   }
@@ -250,7 +247,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, 
   if(!meta) {
     out.affected = static_cast<std::int64_t>(mysql_stmt_affected_rows(st));
     out.last_id = static_cast<std::int64_t>(mysql_stmt_insert_id(st));
-    release.ok = true;
+    lease.ok = true;
     return out;
   }
   const unsigned n = mysql_num_fields(meta.get());
@@ -299,7 +296,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, 
     sink(row);
   }
   if(rc != MYSQL_NO_DATA) check(rc);
-  release.ok = true;
+  lease.ok = true;
   return out;
 }
 

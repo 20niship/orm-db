@@ -35,7 +35,7 @@ struct Rows {
 
 enum class Dialect { sqlite, postgres, mysql };
 
-// 1 行ごとに呼ぶ。値は移動して持ち出してよい。中で同じ接続を使ってはいけない。
+// 1 行ごとに呼ぶ。値は移動して持ち出してよい。中で同じ接続を使ってよい。
 using RowSink = std::function<void(std::vector<Value>&)>;
 
 // 生SQL。コンパイル時定数からしか作れないので、実行時の入力を連結した文字列は渡せない。
