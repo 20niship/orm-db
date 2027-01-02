@@ -140,6 +140,7 @@ GUI (Studio) を除く機能を実装した。0.1.0 で使えるのは型付き�
 - **group by**: 選ぶ列は `group_by` に含める。PostgreSQL は含まれない列をエラーにするが、SQLite と MySQL は任意の行の値を返す。
 - **upsert**: MySQL は衝突対象の列を指定できず、どの unique key でも発火する。MariaDB と MySQL で構文が違うので接続時に判別する。
 - **insert_many**: struct で宣言していない自己参照の FK を持つテーブルでは、親の行を先に並べる (文を分けて挿入するため)。自動採番や DEFAULT で省く列が変わる行と、文字列と Blob が合計 4 MiB を超える分は、別の文に分ける。
+- **行が要らない insert**: `insert` は採番値を含む行を読み戻す。1 件ずつ大量に入れて行が要らない場合は、生SQL の `db.query("INSERT INTO tags (name) VALUES (?)", name)` を使うと速い。
 - **エラー分類**: SQLite は拡張結果コード、PostgreSQL は SQLSTATE、MySQL は errno を例外型に変換する。lock 待ちの超過と SQLite の busy も `SerializationFailure` になる。
 - **キーの型**: `parents`、`children`、`related`、`connect`、`create_with` は、FK と参照先の整数の幅が同じでないとコンパイルエラーになる (切り詰めて別の行を返さないように)。
 - **MySQL の insert**: DEFAULT に任せた列がある場合は、同じ transaction の中で主キーを使って読み直す (SELECT の権限が要る)。主キー自体を DEFAULT に任せた行と、主キーのないテーブルは、渡した値を返す。

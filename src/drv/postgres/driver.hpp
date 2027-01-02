@@ -30,7 +30,7 @@ private:
   void flush_discarded();
   bool binary_result(const std::string& name) const;
   static Value decode_binary(const char* s, int length, Oid type);
-  static Value decode(const PGresult* res, int r, int c);
+  static Value decode(const PGresult* res, int r, int c, Oid type, bool binary);
   // server 側の名前を持つ。破棄した名前は、transaction の外で DEALLOCATE する。
   struct Deallocate {
     PostgresDriver* self;
