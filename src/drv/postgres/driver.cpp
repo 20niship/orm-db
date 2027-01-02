@@ -169,12 +169,17 @@ Rows PostgresDriver::exec_each(std::string_view sql, std::span<const Value> para
   }
   Rows out;
   const int n = PQnfields(res.get());
-  for(int c = 0; c < n; ++c) out.columns.emplace_back(PQfname(res.get(), c));
+  // 型と形式は列ごとに 1 回だけ取る (値ごとに取ると、大量の読み出しで目立つ)。
+  std::vector<std::pair<Oid, bool>> formats_of;
+  for(int c = 0; c < n; ++c) {
+    out.columns.emplace_back(PQfname(res.get(), c));
+    formats_of.emplace_back(PQftype(res.get(), c), PQfformat(res.get(), c) == 1);
+  }
   std::vector<Value> row;
   for(int r = 0; r < PQntuples(res.get()); ++r) {
     row.clear();
     row.reserve(static_cast<std::size_t>(n));
-    for(int c = 0; c < n; ++c) row.push_back(decode(res.get(), r, c));
+    for(int c = 0; c < n; ++c) row.push_back(decode(res.get(), r, c, formats_of[c].first, formats_of[c].second));
     sink(row);
   }
   out.affected = std::atoll(PQcmdTuples(res.get()));
@@ -223,6 +228,7 @@ bool PostgresDriver::binary_result(const std::string& name) const {
   return true;
 }
 
+// 固定長の型 (16, 20, 21, 23, 701) では length を使わない (decode() は 0 を渡す)。
 Value PostgresDriver::decode_binary(const char* s, int length, Oid type) {
   switch(type) {
     case 16: return std::int64_t{s[0] != 0};
@@ -241,11 +247,15 @@ Value PostgresDriver::decode_binary(const char* s, int length, Oid type) {
   }
 }
 
-Value PostgresDriver::decode(const PGresult* res, int r, int c) {
+Value PostgresDriver::decode(const PGresult* res, int r, int c, Oid type, bool binary) {
   if(PQgetisnull(res, r, c)) return std::monostate{};
   const char* s = PQgetvalue(res, r, c);
-  if(PQfformat(res, c) == 1) return decode_binary(s, PQgetlength(res, r, c), PQftype(res, c));
-  switch(PQftype(res, c)) {
+  if(binary) {
+    // 固定長の型は長さを使わないので、聞かない。
+    const bool fixed = type == 16 || type == 20 || type == 21 || type == 23 || type == 701;
+    return decode_binary(s, fixed ? 0 : PQgetlength(res, r, c), type);
+  }
+  switch(type) {
     case 16: return std::int64_t{s[0] == 't'}; // bool
     case 20:
     case 21:
