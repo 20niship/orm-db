@@ -2,6 +2,7 @@
 #include <sqlite3.h>
 
 #include "orm/core.hpp"
+#include "orm/stmt_cache.hpp"
 
 namespace orm {
 
@@ -20,6 +21,8 @@ public:
   bool tx_open() const override { return !sqlite3_get_autocommit(db_); }
   void set_statement_timeout(std::chrono::milliseconds timeout) override;
 
+  void set_statement_cache(std::size_t capacity) override { cache_.set_capacity(capacity); }
+
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:
@@ -27,11 +30,14 @@ private:
     void operator()(sqlite3_stmt* s) const { sqlite3_finalize(s); }
   };
   using Stmt = std::unique_ptr<sqlite3_stmt, Finalize>;
+  // 1 文だけを prepare する。
+  Stmt prepare(std::string_view sql, unsigned flags);
   void check(int rc) const;
   [[noreturn]] void fail() const;
   sqlite3* db_ = nullptr;
   std::chrono::milliseconds timeout_{0};
   std::chrono::steady_clock::time_point deadline_;
+  detail::StmtCache<Stmt> cache_;
 };
 
 std::unique_ptr<Driver> sqlite(const std::string& path);

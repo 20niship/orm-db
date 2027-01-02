@@ -20,6 +20,7 @@ SqliteDriver::SqliteDriver(const std::string& path) {
 }
 
 SqliteDriver::~SqliteDriver() {
+  cache_.clear();
   sqlite3_close_v2(db_);
 }
 
@@ -53,19 +54,39 @@ void SqliteDriver::check(int rc) const {
   throw Error(msg);
 }
 
-Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
+SqliteDriver::Stmt SqliteDriver::prepare(std::string_view sql, unsigned flags) {
   // SQLite は NUL より後ろを読まないので、黙って切り詰めないように拒否する。
   if(sql.find('\0') != std::string_view::npos) throw Error("sqlite: SQL cannot contain NUL");
   sqlite3_stmt* raw = nullptr;
   const char* tail = nullptr;
-  check(sqlite3_prepare_v2(db_, sql.data(), detail::int_length(sql.size()), &raw, &tail));
-  const Stmt st(raw);
+  check(sqlite3_prepare_v3(db_, sql.data(), detail::int_length(sql.size()), flags, &raw, &tail));
+  Stmt st(raw);
   if(!raw) throw Error("sqlite: empty statement");
   // 2 文目 (stacked query) は黙って捨てず拒否する。
   sqlite3_stmt* next = nullptr;
   const int rc_tail = sqlite3_prepare_v2(db_, tail, static_cast<int>(sql.data() + sql.size() - tail), &next, nullptr);
   const Stmt extra(next);
   if(rc_tail != SQLITE_OK || next) throw Error("sqlite: only one statement per call");
+  return st;
+}
+
+Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
+  const bool cached = !params.empty() && cache_.accepts(sql);
+  Stmt owned;
+  Stmt* slot = cached ? cache_.find(sql) : nullptr;
+  if(!slot) {
+    owned = prepare(sql, cached ? SQLITE_PREPARE_PERSISTENT : 0);
+    slot = cached ? cache_.put(sql, std::move(owned)) : &owned;
+  }
+  sqlite3_stmt* const raw = slot->get();
+  // 再利用する statement は、read lock と bind した値を残さない。
+  struct Reset {
+    sqlite3_stmt* st;
+    ~Reset() {
+      sqlite3_reset(st);
+      sqlite3_clear_bindings(st);
+    }
+  } const reset{raw};
   if(sqlite3_bind_parameter_count(raw) != static_cast<int>(params.size())) throw Error("sqlite: parameter count mismatch");
 
   for(int i = 0; i < detail::int_length(params.size()); ++i) {
@@ -88,11 +109,12 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
 
   if(timeout_.count() != 0) deadline_ = std::chrono::steady_clock::now() + timeout_;
   Rows out;
+  const auto before = sqlite3_total_changes64(db_);
+  // schema が変わった statement は最初の step で prepare し直されるので、列はその後で読む。
+  int rc = sqlite3_step(raw);
   const int n = sqlite3_column_count(raw);
   for(int i = 0; i < n; ++i) out.columns.emplace_back(sqlite3_column_name(raw, i));
-  const auto before = sqlite3_total_changes64(db_);
-  int rc;
-  while((rc = sqlite3_step(raw)) == SQLITE_ROW) {
+  for(; rc == SQLITE_ROW; rc = sqlite3_step(raw)) {
     auto& row = out.rows.emplace_back();
     for(int i = 0; i < n; ++i) {
       switch(sqlite3_column_type(raw, i)) {

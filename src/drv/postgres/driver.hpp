@@ -2,6 +2,7 @@
 #include <libpq-fe.h>
 
 #include "orm/core.hpp"
+#include "orm/stmt_cache.hpp"
 
 namespace orm {
 
@@ -19,11 +20,24 @@ public:
 
   void set_statement_timeout(std::chrono::milliseconds timeout) override { exec("SET statement_timeout = " + std::to_string(timeout.count())); }
 
+  // PgBouncer の transaction pooling (1.21 より前) を挟むときは 0 にする。
+  void set_statement_cache(std::size_t capacity) override { cache_.set_capacity(capacity); }
+
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:
   static Value decode(const PGresult* res, int r, int c);
+  // server 側の名前を持つ。破棄で DEALLOCATE する。
+  struct Deallocate {
+    PostgresDriver* self;
+    void operator()(std::string* name) const;
+  };
+  using Stmt = std::unique_ptr<std::string, Deallocate>;
+
   PGconn* conn_;
+  bool forgetting_ = false; // server 側で解放済みなら DEALLOCATE を送らない
+  std::uint64_t next_name_ = 0;
+  detail::StmtCache<Stmt> cache_;
 };
 
 std::unique_ptr<Driver> postgres(const std::string& conninfo);

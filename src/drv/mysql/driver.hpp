@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "orm/core.hpp"
+#include "orm/stmt_cache.hpp"
 
 namespace orm {
 
@@ -32,6 +33,8 @@ public:
   // MySQL は SELECT だけ、MariaDB はすべての文に効く。
   void set_statement_timeout(std::chrono::milliseconds timeout) override;
 
+  void set_statement_cache(std::size_t capacity) override { cache_.set_capacity(capacity); }
+
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:
@@ -46,7 +49,10 @@ private:
 
   Rows prepared(std::string_view sql, std::span<const Value> params);
 
+  using Stmt = std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)>;
+
   MYSQL* conn_;
+  detail::StmtCache<Stmt> cache_;
   bool broken_ = false, mariadb_ = false, rolled_back_ = false;
 };
 

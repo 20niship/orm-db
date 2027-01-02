@@ -101,6 +101,8 @@ public:
   explicit Db(std::unique_ptr<Driver> driver) : driver_(std::move(driver)) {}
 
   Driver& driver() { return *driver_; }
+  // 引数のある文の prepared statement を再利用する数 (既定 64)。0 で無効。
+  void set_statement_cache(std::size_t capacity) { driver_->set_statement_cache(capacity); }
   Dialect dialect() const { return driver_->dialect(); }
   bool healthy() const { return depth_ == 0 && driver_->ok() && !driver_->tx_open(); }
   bool in_transaction() const { return depth_ > 0; }

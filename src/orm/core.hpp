@@ -63,6 +63,8 @@ struct Driver {
   virtual bool tx_open() const { return false; }
   // 1 文の実行時間の上限。0 なら無制限。
   virtual void set_statement_timeout(std::chrono::milliseconds) { throw Error("statement timeout is not supported by this driver"); }
+  // 引数のある文の prepared statement を接続ごとに再利用する数。0 で無効。
+  virtual void set_statement_cache(std::size_t) {}
   // 1 文で bind できる値の数の上限。
   virtual std::size_t max_params() const { return 65535; }
   // MySQL の upsert で挿入しようとした行を別名で参照する (8.0.19 以降)。false なら VALUES(col)。
