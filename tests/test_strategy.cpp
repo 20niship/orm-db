@@ -1,4 +1,4 @@
-// README の「テスト戦略」の T-1〜T-14。他のテストにある確認は繰り返さない。
+// docs/implementation.md の「テスト」の T-1〜T-14。他のテストにある確認は繰り返さない。
 #include <algorithm>
 #include <atomic>
 #include <latch>
