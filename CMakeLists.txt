@@ -163,7 +163,7 @@ if(ORM_BUILD_TESTS)
     tests/test_review.cpp tests/test_strategy.cpp tests/test_relation.cpp tests/test_rollback.cpp
     tests/test_primary_key.cpp tests/test_circular.cpp tests/test_insert.cpp
     tests/test_migration_safety.cpp tests/test_introspect.cpp tests/test_async.cpp
-    tests/test_sql_count.cpp tests/fuzz/test_fuzz.cpp)
+    tests/test_sql_count.cpp tests/test_stmt_cache.cpp tests/fuzz/test_fuzz.cpp)
   target_link_libraries(orm_test PRIVATE orm::orm doctest::doctest)
   target_compile_options(orm_test PRIVATE -Wall -Wextra)
   # pull の出力をテストの中でコンパイルするために使う。

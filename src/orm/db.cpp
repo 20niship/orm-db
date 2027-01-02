@@ -10,7 +10,8 @@ Frag detail::select_sql(const char* table, const Frag& list, const QueryState& s
   if(s.having) f.add(" HAVING ").add(*s.having);
   for(std::size_t i = 0; i < s.order.size(); ++i) f.add(i ? ", " : " ORDER BY ").add(s.order[i]);
   if(s.limit)
-    f.add(" LIMIT ").val(*s.limit);
+    // 値を bind すると SQLite は実行のたびに prepare し直すので、SQL に直接書く (負でない整数)。
+    f.add(" LIMIT " + std::to_string(*s.limit));
   else if(s.offset && d == Dialect::sqlite)
     f.add(" LIMIT -1");
   else if(s.offset && d == Dialect::mysql)

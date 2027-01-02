@@ -328,7 +328,7 @@ TEST_CASE("T-11: 代表的なクエリの SQL が方言ごとの期待値と一�
 
       const std::string select = q(R"(SELECT "Word"."id", "Word"."name", "Word"."hits", "Word"."score" FROM "Word" ORDER BY "Word"."score" ASC)") + (pg ? " NULLS FIRST" : "");
       db.from<Word>().order_by(col<^^Word::score>.asc()).limit(2).offset(1).all();
-      CHECK(last == select + " LIMIT ? OFFSET ?");
+      CHECK(last == select + " LIMIT 2 OFFSET ?");
       db.from<Word>().order_by(col<^^Word::score>.asc()).offset(1).all();
       CHECK(last == select + (pg ? " OFFSET ?" : my ? " LIMIT 18446744073709551615 OFFSET ?" : " LIMIT -1 OFFSET ?"));
     }

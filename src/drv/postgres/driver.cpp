@@ -38,7 +38,14 @@ PostgresDriver::PostgresDriver(const std::string& conninfo) : conn_(open(conninf
   }
 }
 
+void PostgresDriver::Deallocate::operator()(std::string* name) const {
+  const std::unique_ptr<std::string> owned(name);
+  if(!self->forgetting_) self->discarded_.push_back(std::move(*owned));
+}
+
 PostgresDriver::~PostgresDriver() {
+  forgetting_ = true; // 接続を閉じれば解放される
+  cache_.clear();
   PQfinish(conn_);
 }
 
@@ -70,8 +77,43 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
     values[i] = storage[i].c_str();
     lengths[i] = detail::int_length(storage[i].size());
   }
-  // PQexecParams は 1 文しか受け付けない (stacked query 不可)。
-  const std::unique_ptr<PGresult, decltype(&PQclear)> res(PQexecParams(conn_, text.c_str(), detail::int_length(params.size()), nullptr, values.data(), lengths.data(), formats.data(), 0), &PQclear);
+  flush_discarded();
+  // PQexecParams と PQprepare は 1 文しか受け付けない (stacked query 不可)。
+  using Result = std::unique_ptr<PGresult, decltype(&PQclear)>;
+  const int n_params = detail::int_length(params.size());
+  const bool cached = !params.empty() && cache_.accepts(text);
+  const auto run = [&]() -> Result {
+    if(!cached) return {PQexecParams(conn_, text.c_str(), n_params, nullptr, values.data(), lengths.data(), formats.data(), 0), &PQclear};
+    Stmt* st = cache_.find(text);
+    if(!st) {
+      std::string name = "orm_s" + std::to_string(++next_name_);
+      Result prepared(PQprepare(conn_, name.c_str(), text.c_str(), n_params, nullptr), &PQclear);
+      if(PQresultStatus(prepared.get()) != PGRES_COMMAND_OK) return prepared;
+      st = cache_.put(text, Stmt(new std::string(std::move(name)), Deallocate{this}));
+    }
+    return {PQexecPrepared(conn_, (*st)->c_str(), n_params, values.data(), lengths.data(), formats.data(), 0), &PQclear};
+  };
+  Result res = run();
+  if(cached && PQresultStatus(res.get()) != PGRES_COMMAND_OK && PQresultStatus(res.get()) != PGRES_TUPLES_OK) {
+    // 引数の型は prepare で固定されるので、失敗した文は捨てて次の実行で作り直す。
+    // すぐにやり直すのは、この文が実行前に拒否された場合だけ。関数や procedure の中のエラーで二重に実行しない。
+    const auto field = [&](int code) {
+      const char* v = PQresultErrorField(res.get(), code);
+      return std::string_view(v ? v : "");
+    };
+    const Stmt* st = cache_.find(text);
+    const std::string_view state = field(PG_DIAG_SQLSTATE), source = field(PG_DIAG_SOURCE_FUNCTION);
+    const bool changed = state == "0A000" && source == "RevalidateCachedQuery";
+    // 引用符は message の言語で違うので、名前だけを確かめる。
+    const bool missing = st && state == "26000" && source == "FetchPreparedStatement" && field(PG_DIAG_MESSAGE_PRIMARY).contains(**st);
+    forgetting_ = missing;
+    cache_.erase(text);
+    forgetting_ = false;
+    if((changed || missing) && PQtransactionStatus(conn_) == PQTRANS_IDLE) {
+      flush_discarded();
+      res = run();
+    }
+  }
   const auto status = PQresultStatus(res.get());
   if(status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK) {
     // DETAIL は行の値を含むので、主メッセージだけを返す。
@@ -88,6 +130,13 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
   }
   // 失敗した transaction の COMMIT は、エラーにならず ROLLBACK される。
   if(sql == "COMMIT" && std::string_view(PQcmdStatus(res.get())) == "ROLLBACK") throw Error("postgres: transaction was rolled back because a statement in it failed");
+  // 生SQL で解放された statement は忘れる。
+  if(const std::string_view tag = PQcmdStatus(res.get()); tag == "DEALLOCATE ALL" || tag == "DISCARD ALL") {
+    forgetting_ = true;
+    cache_.clear();
+    forgetting_ = false;
+    discarded_.clear();
+  }
   Rows out;
   const int n = PQnfields(res.get());
   for(int c = 0; c < n; ++c) out.columns.emplace_back(PQfname(res.get(), c));
@@ -97,6 +146,13 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
   }
   out.affected = std::atoll(PQcmdTuples(res.get()));
   return out;
+}
+
+// 失敗した transaction の中では DEALLOCATE できず、失敗すると transaction を壊すので、外でだけ送る。
+void PostgresDriver::flush_discarded() {
+  if(discarded_.empty() || PQtransactionStatus(conn_) != PQTRANS_IDLE) return;
+  for(const auto& name : discarded_) PQclear(PQexec(conn_, ("DEALLOCATE " + name).c_str()));
+  discarded_.clear();
 }
 
 Value PostgresDriver::decode(const PGresult* res, int r, int c) {

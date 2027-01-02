@@ -1,5 +1,7 @@
 #include "drv/mysql/driver.hpp"
 
+#include <errmsg.h>
+
 #include <cstdlib>
 #include <format>
 
@@ -69,6 +71,7 @@ MysqlDriver::MysqlDriver(const MysqlConfig& c) : conn_(init()) {
 }
 
 MysqlDriver::~MysqlDriver() {
+  cache_.clear(); // statement は接続より先に閉じる
   mysql_close(conn_);
 }
 
@@ -159,13 +162,36 @@ Rows MysqlDriver::plain(std::string_view sql) {
 }
 
 Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) {
-  const std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> st(mysql_stmt_init(conn_), &mysql_stmt_close);
-  if(!st) fail("out of memory", 0);
+  const bool cached = cache_.accepts(sql);
+  Stmt owned(nullptr, &mysql_stmt_close);
+  Stmt* slot = cached ? cache_.find(sql) : nullptr;
+  if(!slot) {
+    owned = Stmt(mysql_stmt_init(conn_), &mysql_stmt_close);
+    if(!owned) fail("out of memory", 0);
+    if(mysql_stmt_prepare(owned.get(), sql.data(), sql.size())) fail(mysql_stmt_error(owned.get()), mysql_stmt_errno(owned.get()));
+    slot = cached ? cache_.put(sql, std::move(owned)) : &owned;
+  }
+  MYSQL_STMT* const st = slot->get();
+  // 次の実行に結果を残さない。失敗した statement は再利用しない。
+  struct Release {
+    detail::StmtCache<Stmt>& cache;
+    std::string_view sql;
+    MYSQL* conn;
+    MYSQL_STMT* st;
+    bool ok = false;
+    ~Release() {
+      if(!st) return;
+      // CALL の後続の結果は statement を閉じないと読み捨てられないので、再利用しない。
+      if(ok && !mysql_more_results(conn))
+        mysql_stmt_free_result(st);
+      else
+        cache.erase(sql);
+    }
+  } release{cache_, sql, conn_, cached ? st : nullptr};
   auto check = [&](int rc) {
-    if(rc) fail(mysql_stmt_error(st.get()), mysql_stmt_errno(st.get()));
+    if(rc) fail(mysql_stmt_error(st), mysql_stmt_errno(st));
   };
-  check(mysql_stmt_prepare(st.get(), sql.data(), sql.size()));
-  if(mysql_stmt_param_count(st.get()) != params.size()) throw Error("mysql: parameter count mismatch");
+  if(mysql_stmt_param_count(st) != params.size()) throw Error("mysql: parameter count mismatch");
 
   std::vector<MYSQL_BIND> in(params.size()); // 値初期化でゼロ埋め
   std::vector<std::string> decimals(params.size());
@@ -198,14 +224,23 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
       b.buffer_type = MYSQL_TYPE_NULL;
     }
   }
-  check(mysql_stmt_bind_param(st.get(), in.data()));
-  check(mysql_stmt_execute(st.get()));
+  check(mysql_stmt_bind_param(st, in.data()));
+  if(mysql_stmt_execute(st)) {
+    // Connector は列の数が変わった statement を使い続けられないので、prepare し直す。
+    // 文はサーバーで実行済みなので、やり直すのは SELECT だけにする (二重の書き込みを避ける)。
+    if(!cached || mysql_stmt_errno(st) != CR_NEW_STMT_METADATA) check(1);
+    release.st = nullptr;
+    cache_.erase(sql);
+    if(sql.starts_with("SELECT ")) return prepared(sql, params);
+    throw Error("mysql: the result columns changed; the statement ran but its result was discarded");
+  }
 
   Rows out;
-  const Result meta(mysql_stmt_result_metadata(st.get()), &mysql_free_result);
+  const Result meta(mysql_stmt_result_metadata(st), &mysql_free_result);
   if(!meta) {
-    out.affected = static_cast<std::int64_t>(mysql_stmt_affected_rows(st.get()));
-    out.last_id = static_cast<std::int64_t>(mysql_stmt_insert_id(st.get()));
+    out.affected = static_cast<std::int64_t>(mysql_stmt_affected_rows(st));
+    out.last_id = static_cast<std::int64_t>(mysql_stmt_insert_id(st));
+    release.ok = true;
     return out;
   }
   const unsigned n = mysql_num_fields(meta.get());
@@ -225,10 +260,10 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
       res[i].buffer = &reals[i];
     }
   }
-  check(mysql_stmt_bind_result(st.get(), res.data()));
-  check(mysql_stmt_store_result(st.get()));
+  check(mysql_stmt_bind_result(st, res.data()));
+  check(mysql_stmt_store_result(st));
   int rc;
-  while((rc = mysql_stmt_fetch(st.get())) == 0 || rc == MYSQL_DATA_TRUNCATED) {
+  while((rc = mysql_stmt_fetch(st)) == 0 || rc == MYSQL_DATA_TRUNCATED) {
     auto& row = out.rows.emplace_back();
     for(unsigned i = 0; i < n; ++i) {
       if(null[i]) {
@@ -245,12 +280,13 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
         one.buffer_type = MYSQL_TYPE_STRING;
         one.buffer = s.data();
         one.buffer_length = len[i];
-        check(mysql_stmt_fetch_column(st.get(), &one, i, 0));
+        check(mysql_stmt_fetch_column(st, &one, i, 0));
       }
       row.push_back(decode(fields[i], std::move(s)));
     }
   }
   if(rc != MYSQL_NO_DATA) check(rc);
+  release.ok = true;
   return out;
 }
 

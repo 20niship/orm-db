@@ -353,6 +353,18 @@ db.on_query = [](const orm::QueryEvent& e) { log(e.sql, e.elapsed, e.rows, e.fai
 
 DB が transaction を丸ごと rollback した後 (MySQL の deadlock など) は、以降の文が例外になる。PostgreSQL は transaction 内で失敗した文があると `COMMIT` できないので、失敗を捕まえて続ける場合は入れ子の `transaction` で囲む。
 
+### prepared statement の再利用
+
+引数のある文は、接続ごとに最大 64 個を再利用する (SQL の合計 1 MiB まで。256 KiB を超える文は対象外)。
+`db.set_statement_cache(0)` で無効にする。
+
+- PostgreSQL で PgBouncer の transaction pooling (1.21 より前) を挟むときは無効にする。
+- PostgreSQL は 5 回目以降の実行で汎用の実行計画を選ぶことがある。値の偏りが大きい列で遅くなる場合は無効にする。
+- schema を変えた後の PostgreSQL では、接続ごとに最初の 1 回がエラーになることがある (次の実行で作り直す)。
+- MariaDB では、列の数が変わった後に結果を返す文は、大文字の `SELECT ` で始まるものだけを再実行する。それ以外は実行した上でエラーになる。
+- MySQL / MariaDB の `max_prepared_stmt_count` (既定 16382) はサーバー全体の上限なので、接続数 × 64 が超える場合は減らす。
+- `Pool` では factory の中で設定する (返した接続の設定は次の利用者に引き継がれる)。
+
 ### 生SQL
 
 ```cpp
@@ -469,7 +481,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | `Rows{columns, rows, affected, last_id}` | 文の実行結果 |
 | `Dialect` | `sqlite`、`postgres`、`mysql` |
 | `Sql`、`UnsafeSql`、`unsafe_sql(std::string)` | 生SQL。`Sql` はコンパイル時の定数からだけ作れる |
-| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()` |
+| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()`、`set_statement_cache(n)` |
 | `quote_ident(dialect, name)` | 識別子を引用符で囲む |
 | `Error`、`UniqueViolation`、`ForeignKeyViolation`、`SerializationFailure`、`ConnectionError` | 例外 |
 
@@ -533,6 +545,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | `create_with<Fk>(parent, children)` | nested write |
 | `transaction(body)`、`transaction(TxOptions{isolation, retries}, body)` | `Isolation` は `default_`、`read_committed`、`repeatable_read`、`serializable` |
 | `set_statement_timeout(ms)` | 1 文の実行時間の上限 |
+| `set_statement_cache(n)` | 再利用する prepared statement の数 (既定 64、0 で無効) |
 
 ### Query (`orm/query.hpp`)
 
