@@ -37,11 +37,11 @@ orm-db を C API、C++ の sqlite_orm、Rust と Python の ORM と比べた結�
 
 短いほど速い。
 
-![SQLite の操作時間](https://github.com/user-attachments/assets/8c75068a-4cbe-4abf-82c3-c536260416f4)
+![SQLite の操作時間](https://github.com/user-attachments/assets/db8cfc20-ccb0-493d-97e6-03184fce3445)
 
-![PostgreSQL の操作時間](https://github.com/user-attachments/assets/ea220a19-0170-433f-a908-8de2a6a42e64)
+![PostgreSQL の操作時間](https://github.com/user-attachments/assets/961b5d3c-ee1e-4d12-a882-046073c9147d)
 
-![MariaDB の操作時間](https://github.com/user-attachments/assets/d7bd5d0b-fcd6-41ec-b203-1f24f65296a4)
+![MariaDB の操作時間](https://github.com/user-attachments/assets/24501ef7-8aad-4496-8dc8-c909aee3ade0)
 
 ### SQLite
 
@@ -198,7 +198,7 @@ orm-db を C API、C++ の sqlite_orm、Rust と Python の ORM と比べた結�
 
 ## 同時実行
 
-![同時実行の処理件数](https://github.com/user-attachments/assets/9e20aa89-02ae-437c-960a-3dff3c05079d)
+![同時実行の処理件数](https://github.com/user-attachments/assets/cdfa5ee4-f642-4495-9f70-69110c3f73e7)
 
 1 件の transaction は、2 口座の残高を読んで 2 口座を更新する送金。
 
@@ -273,7 +273,7 @@ orm-db を C API、C++ の sqlite_orm、Rust と Python の ORM と比べた結�
 
 ## ビルド時間、メモリ、CPU
 
-![ビルド時間と最大メモリ](https://github.com/user-attachments/assets/bf00b3c7-6962-4157-afbd-5fb149d1e690)
+![ビルド時間と最大メモリ](https://github.com/user-attachments/assets/4884f70e-9996-4302-b560-6dd0e93801c8)
 
 SQLite、libpq、MariaDB の C ライブラリはビルド済みのものを使うので、時間に含まない。依存 crate と orm-db 本体のコンパイルは含む。orm-db は、ベンチマークで使わない migration のコードもコンパイルしている。Rust 側は migration 用の crate を含まない。
 
