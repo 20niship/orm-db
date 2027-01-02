@@ -14,7 +14,9 @@ cmake --build build && ctest --test-dir build
 
 利用側の CMake では、`add_subdirectory` か FetchContent で取り込み (または install して `find_package(orm)`)、`orm::orm` を link する。DB は `ORM_WITH_SQLITE` (既定 ON)、`ORM_WITH_POSTGRES`、`ORM_WITH_MYSQL` で選ぶ。
 
-## 最小の例
+## 使用例
+
+struct がそのままテーブルになる。
 
 ```cpp
 #include <print>
@@ -22,20 +24,74 @@ cmake --build build && ctest --test-dir build
 #include "orm/migrate.hpp"
 #include "drv/sqlite/driver.hpp"
 
+using orm::col;
+
 struct User {
   [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
   [[=orm::unique, =orm::max_length(255)]] std::string email;
   std::string name;
+  std::optional<int> age;  // optional は NULL 可
 };
 
-// app generate init で migration を作り、app apply で適用し、app seed で下の処理を実行する。
+struct Post {
+  [[=orm::primary_key, =orm::auto_increment]] std::int64_t id;
+  [[=orm::references(^^User::id, orm::OnDelete::cascade), =orm::index]] std::int64_t author_id;
+  std::string title;
+};
+
+void demo(orm::Db& db) {
+  // 登録: 戻り値には採番された id が入る
+  User alice = db.insert(User{.email = "alice@example.com", .name = "alice", .age = 30});
+  db.insert_many(std::vector<User>{{.email = "bob@example.com", .name = "bob"},
+                                   {.email = "carol@example.com", .name = "carol", .age = 41}});
+  db.insert(Post{.author_id = alice.id, .title = "hello"});
+
+  // 親と子をまとめて登録する。子の author_id は自動で入る
+  db.create_with<^^Post::author_id>(User{.email = "dave@example.com", .name = "dave"},
+                                    std::vector{Post{.title = "first"}, Post{.title = "second"}});
+
+  // 一覧取得: 条件、並び替え、件数の指定
+  const auto users = db.from<User>()
+                         .where(col<^^User::age> >= 20 || col<^^User::age>.is_null())
+                         .order_by(col<^^User::name>.asc())
+                         .limit(10)
+                         .all();
+
+  // 1 件取得 (std::optional)
+  if(const auto u = db.from<User>().where(col<^^User::email> == "alice@example.com").first()) std::println("found {}", u->name);
+
+  // relation: 1 対多。ユーザーごとの投稿を 1 回の問い合わせで読む
+  auto posts_by_user = db.children<^^Post::author_id>(users);  // User::id -> vector<Post>
+  for(const auto& u : users)
+    for(const auto& p : posts_by_user[u.id]) std::println("{}: {}", u.name, p.title);
+
+  // relation: 多対 1。投稿から著者を引く
+  const auto posts = db.from<Post>().all();
+  auto authors = db.parents<^^Post::author_id>(posts);  // User::id -> User
+  for(const auto& p : posts) std::println("{} by {}", p.title, authors.at(p.author_id).name);
+
+  // join して、投稿のあるユーザーに絞る
+  const auto writers = db.from<User>().inner_join<^^Post::author_id>().distinct().all();
+  std::println("writers: {}", writers.size());
+
+  // 更新と削除。transaction の中で例外が出ると全部戻る
+  db.transaction([&] {
+    alice.name = "Alice";
+    db.save(alice);
+    db.from<User>().where(col<^^User::id> == alice.id).update(col<^^User::age>.set(31));
+    db.from<Post>().where(col<^^Post::title> == "second").remove();
+  });
+
+  // 生SQL。値は ? で渡す
+  struct Count { std::int64_t n; };
+  const auto count = db.query_as<Count>("SELECT COUNT(*) AS n FROM \"Post\" WHERE author_id = ?", alice.id);
+  std::println("alice's posts: {}", count.at(0).n);
+}
+
+// ./app generate init で migration を作り、./app apply でテーブルを作り、./app seed で demo を実行する
 int main(int argc, char** argv) {
-  using orm::col;
-  return orm::migrate::cli<User>(argc, argv, orm::Dialect::sqlite, [] { return orm::sqlite("app.db"); },
-      {.dir = "migrations", .seed = [](orm::Db& db) {
-         db.insert(User{.email = "a@example.com", .name = "alice"});
-         for(const auto& u : db.from<User>().where(col<^^User::name>.starts_with("a")).all()) std::println("{}", u.email);
-       }});
+  return orm::migrate::cli<User, Post>(argc, argv, orm::Dialect::sqlite, [] { return orm::sqlite("app.db"); },
+                                       {.dir = "migrations", .seed = demo});
 }
 ```
 
