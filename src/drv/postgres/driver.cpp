@@ -228,6 +228,7 @@ bool PostgresDriver::binary_result(const std::string& name) const {
   return true;
 }
 
+// 固定長の型 (16, 20, 21, 23, 701) では length を使わない (decode() は 0 を渡す)。
 Value PostgresDriver::decode_binary(const char* s, int length, Oid type) {
   switch(type) {
     case 16: return std::int64_t{s[0] != 0};
