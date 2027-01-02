@@ -97,7 +97,7 @@ TEST_CASE("on_query は SQL・行数・失敗を通知し、bind 値を含まな
   }
 }
 
-TEST_CASE("insert_many は複数行 VALUES を bind 上限で分割し、1 transaction で入れる") {
+TEST_CASE("insert_many は文を分割し、1 transaction で入れる") {
   for(const auto& backend : test::backends()) {
     SUBCASE(backend.name) {
       orm::Db db(backend.connect());
@@ -113,8 +113,8 @@ TEST_CASE("insert_many は複数行 VALUES を bind 上限で分割し、1 trans
         commits += e.sql == "COMMIT";
       };
       db.insert_many(rows);
-      CHECK(inserts > 1);
-      CHECK(inserts < 10);
+      // SQLite は 1 行ずつ、他は 1000 行ずつ。
+      CHECK(inserts == (db.dialect() == orm::Dialect::sqlite ? n : (n + 999) / 1000));
       CHECK(commits == 1);
       CHECK(db.from<Article>().count() == n);
 

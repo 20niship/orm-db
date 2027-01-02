@@ -1,6 +1,11 @@
 // prepared statement の再利用。引数のある文だけが対象。
 #include "test_util.hpp"
 
+struct Node {
+  [[= orm::primary_key]] std::int64_t id;
+  [[= orm::references(^^Node::id)]] std::int64_t parent;
+};
+
 namespace {
 
 std::int64_t number(const orm::Value& v) {
@@ -274,3 +279,39 @@ TEST_CASE("PostgreSQL: 列を増やした後の transaction 内の SELECT と、
   CHECK(db.query(now).rows != first);
 }
 #endif
+
+#ifdef ORM_WITH_MYSQL
+TEST_CASE("MySQL: SELECT で受け取る値は、型と長さによらず同じ") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      if(db.dialect() != orm::Dialect::mysql) continue;
+      test::drop_tables(db, {"stmt_cache"});
+      db.query("CREATE TABLE stmt_cache (a tinyint, b bigint, c float, d double, e text, f blob)");
+      for(const std::size_t n : {127u, 128u, 129u, 5000u}) {
+        db.query("DELETE FROM stmt_cache");
+        const std::string text(n, 'x');
+        db.query("INSERT INTO stmt_cache VALUES (-128, -9223372036854775807, 1.1, 0.1, ?, ?)", text, orm::Blob(n, std::byte{7}));
+        const auto row = db.query("SELECT * FROM stmt_cache").rows.at(0);
+        CHECK(row == std::vector<orm::Value>{std::int64_t{-128}, std::int64_t{-9223372036854775807}, 1.1, 0.1, text, orm::Blob(n, std::byte{7})});
+      }
+    }
+  }
+}
+#endif
+
+TEST_CASE("insert_many: 自己参照の FK は、後の行を参照できる") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      if(db.dialect() == orm::Dialect::mysql) continue; // 行ごとに検査する
+      test::drop_tables(db, {"Node"});
+      db.query("CREATE TABLE \"Node\" (id bigint PRIMARY KEY, parent bigint REFERENCES \"Node\" (id))");
+      std::vector<Node> rows;
+      for(int i = 1; i <= 1500; ++i) rows.push_back({i, 1500});
+      db.insert_many(rows);
+      CHECK(db.from<Node>().count() == 1500);
+      test::drop_tables(db, {"Node"});
+    }
+  }
+}

@@ -89,8 +89,9 @@ Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
 
 Rows MysqlDriver::exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   if(sql == "BEGIN" || sql == "ROLLBACK") rolled_back_ = false;
-  // 引数なしは text protocol (SAVEPOINT などは prepared statement にできない)。
-  return params.empty() ? plain(sql, sink) : prepared(sql, params, sink);
+  // 引数のない SELECT 以外は text protocol (SAVEPOINT などは prepared statement にできない)。
+  // SELECT は binary protocol の方が、サーバーの変換と転送が少ない。
+  return params.empty() && !sql.starts_with("SELECT ") ? plain(sql, sink) : prepared(sql, params, sink);
 }
 
 [[noreturn]] void MysqlDriver::fail(const char* msg, unsigned code) {
@@ -256,15 +257,44 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, 
   std::vector<unsigned long> len(n);
   const std::unique_ptr<Flag[]> null(new Flag[n]());
   std::vector<double> reals(n);
-  const auto is_real = [&](unsigned i) { return fields[i].type == MYSQL_TYPE_DOUBLE || fields[i].type == MYSQL_TYPE_FLOAT; };
+  std::vector<std::int64_t> ints(n);
+  std::vector<float> floats(n);
+  // 短い値は fetch で直接受け取り、収まらない列だけ読み直す。
+  constexpr std::size_t inline_size = 128;
+  std::vector<char> buffers(n * inline_size);
+  enum class Kind { integer, real, single, bytes };
+  std::vector<Kind> kinds(n, Kind::bytes);
   for(unsigned i = 0; i < n; ++i) {
     out.columns.emplace_back(fields[i].name);
-    res[i].buffer_type = MYSQL_TYPE_STRING; // まず長さだけ取り、列ごとに読み直す
     res[i].length = &len[i];
     res[i].is_null = &null[i];
-    if(is_real(i)) { // MariaDB Connector/C は浮動小数の文字列としての長さを返さないので、直接受け取る。
+    switch(fields[i].type) {
+      // MariaDB Connector/C は浮動小数の文字列としての長さを返さないので、直接受け取る。
+      case MYSQL_TYPE_FLOAT: kinds[i] = Kind::single; break;
+      case MYSQL_TYPE_DOUBLE: kinds[i] = Kind::real; break;
+      case MYSQL_TYPE_TINY:
+      case MYSQL_TYPE_SHORT:
+      case MYSQL_TYPE_INT24:
+      case MYSQL_TYPE_LONG:
+      case MYSQL_TYPE_YEAR: kinds[i] = Kind::integer; break;
+      case MYSQL_TYPE_LONGLONG:
+        if(!(fields[i].flags & UNSIGNED_FLAG)) kinds[i] = Kind::integer;
+        break;
+      default: break;
+    }
+    if(kinds[i] == Kind::single) {
+      res[i].buffer_type = MYSQL_TYPE_FLOAT;
+      res[i].buffer = &floats[i];
+    } else if(kinds[i] == Kind::real) {
       res[i].buffer_type = MYSQL_TYPE_DOUBLE;
       res[i].buffer = &reals[i];
+    } else if(kinds[i] == Kind::integer) {
+      res[i].buffer_type = MYSQL_TYPE_LONGLONG;
+      res[i].buffer = &ints[i];
+    } else {
+      res[i].buffer_type = MYSQL_TYPE_STRING;
+      res[i].buffer = &buffers[i * inline_size];
+      res[i].buffer_length = inline_size;
     }
   }
   check(mysql_stmt_bind_result(st, res.data()));
@@ -279,12 +309,23 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, 
         row.emplace_back();
         continue;
       }
-      if(is_real(i)) {
+      if(kinds[i] == Kind::real) {
         row.emplace_back(reals[i]);
         continue;
       }
-      std::string s(len[i], '\0');
-      if(len[i]) {
+      if(kinds[i] == Kind::single) { // text protocol と同じく、float の最短の表記を double にする
+        row.emplace_back(std::strtod(std::format("{}", floats[i]).c_str(), nullptr));
+        continue;
+      }
+      if(kinds[i] == Kind::integer) {
+        row.emplace_back(ints[i]);
+        continue;
+      }
+      std::string s;
+      if(len[i] <= inline_size) {
+        s.assign(&buffers[i * inline_size], len[i]);
+      } else {
+        s.resize(len[i]);
         MYSQL_BIND one{};
         one.buffer_type = MYSQL_TYPE_STRING;
         one.buffer = s.data();
