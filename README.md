@@ -2,6 +2,8 @@
 
 C++26 reflection を使う Prisma 風の ORM。使い方、API リファレンス、互換性の方針に加えて、既存 OSS の調査 (2026-12-31 時点)、設計、テスト戦略、実装の経緯をまとめる。
 
+他の ORM との速さ、同時実行、ビルド時間の比較は [docs/benchmark.md](docs/benchmark.md) にある。
+
 ## 既存 OSS の機能一覧
 
 GUI (Studio) を除く機能を実装した。0.1.0 で使えるのは型付きクエリ (join・集計・upsert を含む)、relation の読み込み、transaction、接続プール、生SQL、クエリログとエラー分類、migration の生成と適用、日時・Decimal・UUID・JSON・enum 型、複合 index / unique、多対多と nested write、rollback、主キー変更、循環 FK、既存 DB からの struct 生成 (pull)、baseline、drift、seed、async、`find_package(orm)` での利用。
