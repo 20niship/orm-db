@@ -176,16 +176,18 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
   struct Release {
     detail::StmtCache<Stmt>& cache;
     std::string_view sql;
+    MYSQL* conn;
     MYSQL_STMT* st;
     bool ok = false;
     ~Release() {
       if(!st) return;
-      if(ok)
+      // CALL の後続の結果は statement を閉じないと読み捨てられないので、再利用しない。
+      if(ok && !mysql_more_results(conn))
         mysql_stmt_free_result(st);
       else
         cache.erase(sql);
     }
-  } release{cache_, sql, cached ? st : nullptr};
+  } release{cache_, sql, conn_, cached ? st : nullptr};
   auto check = [&](int rc) {
     if(rc) fail(mysql_stmt_error(st), mysql_stmt_errno(st));
   };

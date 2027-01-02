@@ -105,3 +105,66 @@ TEST_CASE("prepared statement: PostgreSQL では引数のある文だけを、�
   CHECK(count() == 0);
 }
 #endif
+
+#ifdef ORM_WITH_POSTGRES
+TEST_CASE("prepared statement: PostgreSQL は procedure の中のエラーで二重に実行しない") {
+  const auto url = test::env("ORM_TEST_PG");
+  if(url.empty()) return;
+  orm::Db db(orm::postgres(url));
+  setup(db);
+  db.query("CREATE OR REPLACE PROCEDURE stmt_cache_p(x int) LANGUAGE plpgsql AS $$ BEGIN "
+           "INSERT INTO stmt_cache VALUES (x + (SELECT count(*) FROM stmt_cache), 0); COMMIT; RAISE feature_not_supported; END $$");
+  for(int i = 0; i < 2; ++i) CHECK_THROWS_AS(db.query("CALL stmt_cache_p(?)", 100), orm::Error);
+  CHECK(number(db.query("SELECT count(*) FROM stmt_cache").rows[0][0]) == 3);
+  db.query("DROP PROCEDURE stmt_cache_p");
+}
+
+TEST_CASE("prepared statement: PostgreSQL は列の型を変えた後、次の実行から成功する") {
+  const auto url = test::env("ORM_TEST_PG");
+  if(url.empty()) return;
+  orm::Db db(orm::postgres(url));
+  setup(db);
+  const orm::Sql select = "SELECT n FROM stmt_cache WHERE id = ?";
+  CHECK(db.query(select, 1).rows.size() == 1);
+  db.query("ALTER TABLE stmt_cache ALTER COLUMN id TYPE bigint");
+  CHECK_THROWS(db.query(select, std::int64_t{5000000000}));
+  CHECK(db.query(select, std::int64_t{5000000000}).rows.empty());
+}
+
+TEST_CASE("prepared statement: PostgreSQL は捨てた文を transaction の外で解放する") {
+  const auto url = test::env("ORM_TEST_PG");
+  if(url.empty()) return;
+  orm::Db db(orm::postgres(url));
+  setup(db);
+  const auto count = [&] { return number(db.query("SELECT count(*) FROM pg_prepared_statements").rows[0][0]); };
+  db.set_statement_cache(1);
+  const orm::Sql first = "SELECT n FROM stmt_cache WHERE id = ?", second = "SELECT id FROM stmt_cache WHERE id = ?";
+  // 個別の解放を含む transaction で追い出しても、transaction は壊れない。
+  db.query(first, 1);
+  db.transaction([&] {
+    db.query("DO $$ BEGIN EXECUTE 'DEALLOCATE ALL'; END $$");
+    CHECK(db.query(second, 1).rows.size() == 1);
+  });
+  for(int i = 0; i < 3; ++i) db.query("DISCARD PLANS");
+  db.query(first, 1);
+  CHECK(count() == 1);
+}
+#endif
+
+#ifdef ORM_WITH_MYSQL
+TEST_CASE("prepared statement: MySQL は結果を返す CALL の後も接続を使える") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      if(db.dialect() != orm::Dialect::mysql) continue;
+      db.query("DROP PROCEDURE IF EXISTS stmt_cache_p");
+      db.query("CREATE PROCEDURE stmt_cache_p(IN x int) SELECT x AS x");
+      for(int i = 0; i < 3; ++i) {
+        CHECK(db.query("CALL stmt_cache_p(?)", i).rows.size() == 1);
+        CHECK(db.query("SELECT 2").rows.size() == 1);
+      }
+      db.query("DROP PROCEDURE stmt_cache_p");
+    }
+  }
+}
+#endif

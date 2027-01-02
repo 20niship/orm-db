@@ -360,8 +360,10 @@ DB が transaction を丸ごと rollback した後 (MySQL の deadlock など) �
 
 - PostgreSQL で PgBouncer の transaction pooling (1.21 より前) を挟むときは無効にする。
 - PostgreSQL は 5 回目以降の実行で汎用の実行計画を選ぶことがある。値の偏りが大きい列で遅くなる場合は無効にする。
-- schema を変えた後の PostgreSQL では、transaction の中の最初の 1 回がエラーになることがある。
-- MariaDB では、列の数が変わった後の `SELECT` 以外の結果を返す文は、実行した上でエラーになる。
+- schema を変えた後の PostgreSQL では、接続ごとに最初の 1 回がエラーになることがある (次の実行で作り直す)。
+- MariaDB では、列の数が変わった後に結果を返す文は、大文字の `SELECT ` で始まるものだけを再実行する。それ以外は実行した上でエラーになる。
+- MySQL / MariaDB の `max_prepared_stmt_count` (既定 16382) はサーバー全体の上限なので、接続数 × 64 が超える場合は減らす。
+- `Pool` では factory の中で設定する (返した接続の設定は次の利用者に引き継がれる)。
 
 ### 生SQL
 

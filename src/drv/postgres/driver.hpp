@@ -26,8 +26,9 @@ public:
   Rows exec(std::string_view sql, std::span<const Value> params = {}) override;
 
 private:
+  void flush_discarded();
   static Value decode(const PGresult* res, int r, int c);
-  // server 側の名前を持つ。破棄で DEALLOCATE する。
+  // server 側の名前を持つ。破棄した名前は、transaction の外で DEALLOCATE する。
   struct Deallocate {
     PostgresDriver* self;
     void operator()(std::string* name) const;
@@ -37,6 +38,7 @@ private:
   PGconn* conn_;
   bool forgetting_ = false; // server 側で解放済みなら DEALLOCATE を送らない
   std::uint64_t next_name_ = 0;
+  std::vector<std::string> discarded_; // cache_ の破棄で追加するので、cache_ より先に宣言する
   detail::StmtCache<Stmt> cache_;
 };
 
