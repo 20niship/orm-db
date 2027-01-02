@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -34,6 +35,9 @@ struct Rows {
 
 enum class Dialect { sqlite, postgres, mysql };
 
+// 1 行ごとに呼ぶ。値は移動して持ち出してよい。中で同じ接続を使ってはいけない。
+using RowSink = std::function<void(std::vector<Value>&)>;
+
 // 生SQL。コンパイル時定数からしか作れないので、実行時の入力を連結した文字列は渡せない。
 class Sql {
 public:
@@ -55,6 +59,13 @@ UnsafeSql unsafe_sql(std::string text);
 struct Driver {
   virtual ~Driver() = default;
   virtual Rows exec(std::string_view sql, std::span<const Value> params = {}) = 0;
+  // 行を Rows にためず、1 行ずつ sink に渡す。戻り値の rows は空。
+  virtual Rows exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
+    Rows out = exec(sql, params);
+    for(auto& row : out.rows) sink(row);
+    out.rows.clear();
+    return out;
+  }
   virtual Dialect dialect() const = 0;
   virtual bool ok() const { return true; }
   // transaction の中で DB 側がそれを勝手に rollback したら false。

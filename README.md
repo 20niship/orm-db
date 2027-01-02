@@ -481,7 +481,7 @@ target_link_libraries(app PRIVATE orm::orm)
 | `Rows{columns, rows, affected, last_id}` | 文の実行結果 |
 | `Dialect` | `sqlite`、`postgres`、`mysql` |
 | `Sql`、`UnsafeSql`、`unsafe_sql(std::string)` | 生SQL。`Sql` はコンパイル時の定数からだけ作れる |
-| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()`、`set_statement_cache(n)` |
+| `Driver` | `exec(sql, params)`、`dialect()` が必須。任意は `ok()`、`tx_active()`、`tx_open()`、`set_statement_timeout(ms)`、`max_params()`、`upsert_row_alias()`、`set_statement_cache(n)`、`exec_each(sql, params, sink)` (行をためずに 1 行ずつ渡す) |
 | `quote_ident(dialect, name)` | 識別子を引用符で囲む |
 | `Error`、`UniqueViolation`、`ForeignKeyViolation`、`SerializationFailure`、`ConnectionError` | 例外 |
 

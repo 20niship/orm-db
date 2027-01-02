@@ -50,6 +50,13 @@ PostgresDriver::~PostgresDriver() {
 }
 
 Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
+  std::vector<std::vector<Value>> rows;
+  Rows out = exec_each(sql, params, [&](std::vector<Value>& row) { rows.push_back(std::move(row)); });
+  out.rows = std::move(rows);
+  return out;
+}
+
+Rows PostgresDriver::exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   // libpq は C 文字列として読むので、黙って切り詰めないように拒否する。
   if(sql.find('\0') != std::string_view::npos) throw Error("postgres: SQL cannot contain NUL");
   // bind 値がなくても `??` を `?` にする。
@@ -140,9 +147,12 @@ Rows PostgresDriver::exec(std::string_view sql, std::span<const Value> params) {
   Rows out;
   const int n = PQnfields(res.get());
   for(int c = 0; c < n; ++c) out.columns.emplace_back(PQfname(res.get(), c));
+  std::vector<Value> row;
   for(int r = 0; r < PQntuples(res.get()); ++r) {
-    auto& row = out.rows.emplace_back();
+    row.clear();
+    row.reserve(static_cast<std::size_t>(n));
     for(int c = 0; c < n; ++c) row.push_back(decode(res.get(), r, c));
+    sink(row);
   }
   out.affected = std::atoll(PQcmdTuples(res.get()));
   return out;

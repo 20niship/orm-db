@@ -3,7 +3,8 @@
 namespace orm {
 
 SqliteDriver::SqliteDriver(const std::string& path) {
-  if(sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+  // 1 つの接続は同時に 1 スレッドだけが使う (Driver の約束) ので、SQLite の mutex は使わない。
+  if(sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
     const std::string msg = db_ ? sqlite3_errmsg(db_) : "out of memory";
     sqlite3_close(db_);
     throw ConnectionError("sqlite open: " + msg);
@@ -71,6 +72,13 @@ SqliteDriver::Stmt SqliteDriver::prepare(std::string_view sql, unsigned flags) {
 }
 
 Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
+  std::vector<std::vector<Value>> rows;
+  Rows out = exec_each(sql, params, [&](std::vector<Value>& row) { rows.push_back(std::move(row)); });
+  out.rows = std::move(rows);
+  return out;
+}
+
+Rows SqliteDriver::exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   const bool cached = !params.empty() && cache_.accepts(sql);
   Stmt owned;
   Stmt* slot = cached ? cache_.find(sql) : nullptr;
@@ -114,8 +122,10 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
   int rc = sqlite3_step(raw);
   const int n = sqlite3_column_count(raw);
   for(int i = 0; i < n; ++i) out.columns.emplace_back(sqlite3_column_name(raw, i));
+  std::vector<Value> row;
   for(; rc == SQLITE_ROW; rc = sqlite3_step(raw)) {
-    auto& row = out.rows.emplace_back();
+    row.clear();
+    row.reserve(static_cast<std::size_t>(n));
     for(int i = 0; i < n; ++i) {
       switch(sqlite3_column_type(raw, i)) {
         case SQLITE_INTEGER: row.emplace_back(std::int64_t{sqlite3_column_int64(raw, i)}); break;
@@ -133,6 +143,7 @@ Rows SqliteDriver::exec(std::string_view sql, std::span<const Value> params) {
         default: row.emplace_back(std::monostate{});
       }
     }
+    sink(row);
   }
   if(rc != SQLITE_DONE) check(rc);
   out.affected = sqlite3_total_changes64(db_) == before ? 0 : sqlite3_changes64(db_);

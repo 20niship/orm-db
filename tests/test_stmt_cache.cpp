@@ -168,3 +168,34 @@ TEST_CASE("prepared statement: MySQL は結果を返す CALL の後も接続を�
   }
 }
 #endif
+
+TEST_CASE("exec_each: 途中の例外の後も接続を使え、on_query は行数を数える") {
+  for(const auto& backend : test::backends()) {
+    SUBCASE(backend.name) {
+      orm::Db db(backend.connect());
+      setup(db);
+      db.query("INSERT INTO stmt_cache VALUES (?, ?)", 2, 20);
+      const std::vector<orm::Value> params{std::int64_t{0}};
+      for(const char* sql : {"SELECT n FROM stmt_cache WHERE id > ?", "SELECT n FROM stmt_cache"}) {
+        const std::span<const orm::Value> bound(params.data(), std::string_view(sql).contains('?') ? 1 : 0);
+        int calls = 0;
+        CHECK_THROWS_AS(db.driver().exec_each(sql, bound,
+                                              [&](std::vector<orm::Value>&) {
+                                                ++calls;
+                                                throw orm::Error("stop");
+                                              }),
+                        orm::Error);
+        CHECK(calls == 1);
+        CHECK(db.driver().exec(sql, bound).rows.size() == 2);
+      }
+      std::int64_t rows = 0;
+      db.on_query = [&](const orm::QueryEvent& e) { rows = e.rows; };
+      orm::Frag f;
+      f.add("SELECT n FROM stmt_cache");
+      int seen = 0;
+      db.run_each(f, [&](std::vector<orm::Value>&) { ++seen; });
+      CHECK(seen == 2);
+      CHECK(rows == 2);
+    }
+  }
+}

@@ -81,9 +81,16 @@ void MysqlDriver::set_statement_timeout(std::chrono::milliseconds timeout) {
 }
 
 Rows MysqlDriver::exec(std::string_view sql, std::span<const Value> params) {
+  std::vector<std::vector<Value>> rows;
+  Rows out = exec_each(sql, params, [&](std::vector<Value>& row) { rows.push_back(std::move(row)); });
+  out.rows = std::move(rows);
+  return out;
+}
+
+Rows MysqlDriver::exec_each(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   if(sql == "BEGIN" || sql == "ROLLBACK") rolled_back_ = false;
   // 引数なしは text protocol (SAVEPOINT などは prepared statement にできない)。
-  return params.empty() ? plain(sql) : prepared(sql, params);
+  return params.empty() ? plain(sql, sink) : prepared(sql, params, sink);
 }
 
 [[noreturn]] void MysqlDriver::fail(const char* msg, unsigned code) {
@@ -140,7 +147,7 @@ Value MysqlDriver::decode(const MYSQL_FIELD& f, std::string s) {
   }
 }
 
-Rows MysqlDriver::plain(std::string_view sql) {
+Rows MysqlDriver::plain(std::string_view sql, const RowSink& sink) {
   if(mysql_real_query(conn_, sql.data(), sql.size())) fail(mysql_error(conn_), mysql_errno(conn_));
   Rows out;
   const Result res(mysql_store_result(conn_), &mysql_free_result);
@@ -153,15 +160,18 @@ Rows MysqlDriver::plain(std::string_view sql) {
   const unsigned n = mysql_num_fields(res.get());
   const MYSQL_FIELD* fields = mysql_fetch_fields(res.get());
   for(unsigned i = 0; i < n; ++i) out.columns.emplace_back(fields[i].name);
+  std::vector<Value> row;
   while(MYSQL_ROW r = mysql_fetch_row(res.get())) {
     const unsigned long* len = mysql_fetch_lengths(res.get());
-    auto& row = out.rows.emplace_back();
+    row.clear();
+    row.reserve(n);
     for(unsigned i = 0; i < n; ++i) row.push_back(r[i] ? decode(fields[i], std::string(r[i], len[i])) : Value{});
+    sink(row);
   }
   return out;
 }
 
-Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) {
+Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params, const RowSink& sink) {
   const bool cached = cache_.accepts(sql);
   Stmt owned(nullptr, &mysql_stmt_close);
   Stmt* slot = cached ? cache_.find(sql) : nullptr;
@@ -231,7 +241,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
     if(!cached || mysql_stmt_errno(st) != CR_NEW_STMT_METADATA) check(1);
     release.st = nullptr;
     cache_.erase(sql);
-    if(sql.starts_with("SELECT ")) return prepared(sql, params);
+    if(sql.starts_with("SELECT ")) return prepared(sql, params, sink);
     throw Error("mysql: the result columns changed; the statement ran but its result was discarded");
   }
 
@@ -263,8 +273,10 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
   check(mysql_stmt_bind_result(st, res.data()));
   check(mysql_stmt_store_result(st));
   int rc;
+  std::vector<Value> row;
   while((rc = mysql_stmt_fetch(st)) == 0 || rc == MYSQL_DATA_TRUNCATED) {
-    auto& row = out.rows.emplace_back();
+    row.clear();
+    row.reserve(n);
     for(unsigned i = 0; i < n; ++i) {
       if(null[i]) {
         row.emplace_back();
@@ -284,6 +296,7 @@ Rows MysqlDriver::prepared(std::string_view sql, std::span<const Value> params) 
       }
       row.push_back(decode(fields[i], std::move(s)));
     }
+    sink(row);
   }
   if(rc != MYSQL_NO_DATA) check(rc);
   release.ok = true;
