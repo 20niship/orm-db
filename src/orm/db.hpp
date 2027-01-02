@@ -45,6 +45,12 @@ template <class T> T read_row(std::vector<Value>& row) {
   }
   return out;
 }
+// 自分のテーブルを参照する FK があるか。
+template <class T> consteval bool references_self() {
+  for(auto m : members<T>())
+    if(find_attr(m, Attr::references) && std::meta::parent_of(referenced_member(m)) == ^^T) return true;
+  return false;
+}
 // references() を持つメンバの参照先メンバと、その struct。
 template <std::meta::info Fk> consteval std::meta::info referenced_key() {
   static_assert(find_attr(Fk, Attr::references).has_value(), "relation needs a member with references()");
@@ -116,7 +122,7 @@ public:
   explicit Db(std::unique_ptr<Driver> driver) : driver_(std::move(driver)) {}
 
   Driver& driver() { return *driver_; }
-  // 引数のある文の prepared statement を再利用する数 (既定 64)。0 で無効。
+  // 再利用する prepared statement の数 (既定 64)。0 で無効。
   void set_statement_cache(std::size_t capacity) { driver_->set_statement_cache(capacity); }
   Dialect dialect() const { return driver_->dialect(); }
   bool healthy() const { return depth_ == 0 && driver_->ok() && !driver_->tx_open(); }
@@ -201,7 +207,8 @@ public:
       std::size_t bytes = 0, count = 0, sql_rows = 0;
       std::string sql;
       // 1 文の行数を抑えて、同じ文を再利用する。SQLite は通信がないので小さくてよい。
-      const std::size_t max_rows = dialect() == Dialect::sqlite ? 1 : 1000;
+      // 自己参照の FK は文の終わりに検査されるので、後の行を参照できるように bind の上限まで 1 文にする。
+      const std::size_t max_rows = detail::references_self<T>() ? std::numeric_limits<std::size_t>::max() : dialect() == Dialect::sqlite ? 1 : 1000;
       const auto flush = [&] {
         if(values.empty()) return;
         if(count != sql_rows) sql = insert_sql(table_name<T>, cols, sql_rows = count);
